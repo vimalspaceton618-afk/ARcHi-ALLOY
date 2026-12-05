@@ -105,7 +105,7 @@ pub fn load(root: &Path, release_pin: &str, export_pin: &str,
     for name in SPLITS {
         let entry = all_splits.get(name).ok_or_else(|| error("Missing release split"))?;
         let expected_file = format!("{name}.jsonl");
-        if entry["file"].as_str() != Some(&expected_file) {
+        if entry["file"].as_str() != Some(expected_file.as_str()) {
             return Err(error("Unexpected packed split file name"));
         }
         let expected_sha = entry["sha256"].as_str().ok_or_else(|| error("Split has no checksum"))?;
