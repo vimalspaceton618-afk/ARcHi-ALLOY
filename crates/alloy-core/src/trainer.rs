@@ -25,7 +25,7 @@ pub fn train_to_step(state: &mut TrainingState, corpus: &Corpus, target_step: u6
     let mut losses = Vec::new();
     while state.optimizer.step < target_step {
         let sample = &corpus.sequences[(state.processed_sequences as usize) % corpus.sequences.len()];
-        let (loss, gradients) = state.model.loss_and_grad(&sample.input, &sample.target)?;
+        let (loss, gradients) = state.model.loss_and_grad_masked(&sample.input, &sample.target, &sample.loss_mask)?;
         state.optimizer.update(&mut state.model, &gradients, 1.0)?;
         state.processed_sequences += 1;
         losses.push(loss);
@@ -37,7 +37,7 @@ pub fn evaluate(model: &CpuModel, corpus: &Corpus, max_sequences: usize) -> Resu
     let sample_count = max_sequences.min(corpus.sequences.len());
     let mut total = 0.0;
     for row in corpus.sequences.iter().take(sample_count) {
-        total += model.loss(&row.input, &row.target)?;
+        total += model.loss_masked(&row.input, &row.target, &row.loss_mask)?;
     }
     Ok(total / sample_count as f64)
 }
