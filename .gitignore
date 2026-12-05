@@ -1,0 +1,14 @@
+/target/
+/alloy-run/
+/alloy-*/
+/*.tmp
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.parquet
+.env
+.env.*
+data/private/
+cache/
+__pycache__/
