@@ -43,6 +43,52 @@ jobs:
           cargo run --quiet -p alloy-cli --bin alloy -- eval --checkpoint /tmp/alloy-demo/checkpoint.json --demo
           cargo run --quiet -p alloy-cli --bin alloy -- demo --steps 3 --out /tmp/alloy-demo --resume /tmp/alloy-demo/checkpoint.json
           cargo run --quiet -p alloy-cli --bin alloy -- plan --gpus 256 --tp 2 --pp 8 --dp 16 --ep 8
+      - name: Set up pinned Python for ADA-Datasets producer
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install independently pinned ADA-Datasets v0.4
+        run: |
+          git clone https://github.com/vimalspaceton618-afk/ADA-Datasets.git /tmp/alloy-ada-datasets
+          git -C /tmp/alloy-ada-datasets checkout ed970d452979eea5decebd88457282f0610b685f
+          python -m pip install -e '/tmp/alloy-ada-datasets[release]'
+      - name: Produce and check an immutable synthetic ADA training release
+        run: |
+          python /tmp/alloy-ada-datasets/examples/make_release_fixture.py --output-dir /tmp/alloy-fixture
+          python -m ada_datasets.cli governance --status /tmp/alloy-governance.json init
+          python -m ada_datasets.cli release \
+            --recipe /tmp/alloy-fixture/recipe.json \
+            --work-dir /tmp/alloy-work \
+            --output /tmp/alloy-ada-release \
+            --workers 2 --status /tmp/alloy-governance.json
+          RELEASE_SHA=$(sha256sum /tmp/alloy-ada-release/manifest.json | cut -d ' ' -f 1)
+          python -m ada_datasets.cli verify \
+            --output /tmp/alloy-ada-release --expected-manifest-sha256 "$RELEASE_SHA"
+          python tools/export_ada_packed.py \
+            --release-dir /tmp/alloy-ada-release --release-sha256 "$RELEASE_SHA" \
+            --status /tmp/alloy-governance.json --output /tmp/alloy-packed > /tmp/alloy-export-summary.json
+          EXPORT_SHA=$(python -c 'import json; print(json.load(open("/tmp/alloy-export-summary.json"))["export_manifest_sha256"])')
+          echo "RELEASE_SHA=$RELEASE_SHA" >> "$GITHUB_ENV"
+          echo "EXPORT_SHA=$EXPORT_SHA" >> "$GITHUB_ENV"
+      - name: Rust native packed-token BPE + masked-loss integration
+        run: |
+          cargo run --quiet -p alloy-cli --bin alloy -- packed-inspect \
+            --export /tmp/alloy-packed --pin "$RELEASE_SHA" \
+            --export-sha "$EXPORT_SHA" --status /tmp/alloy-governance.json
+          cargo run --quiet -p alloy-cli --bin alloy -- train-packed \
+            --export /tmp/alloy-packed --pin "$RELEASE_SHA" \
+            --export-sha "$EXPORT_SHA" --status /tmp/alloy-governance.json \
+            --steps 1 --out /tmp/alloy-packed-training
+          cargo run --quiet -p alloy-cli --bin alloy -- eval-packed \
+            --checkpoint /tmp/alloy-packed-training/checkpoint.json \
+            --export /tmp/alloy-packed --pin "$RELEASE_SHA" \
+            --export-sha "$EXPORT_SHA" --status /tmp/alloy-governance.json --split validation
+          if cargo run --quiet -p alloy-cli --bin alloy -- packed-inspect \
+              --export /tmp/alloy-packed --pin "$RELEASE_SHA" \
+              --export-sha "$(printf '%064d' 0)" --status /tmp/alloy-governance.json; then
+            echo "ERROR: corrupted export pin accepted"
+            exit 1
+          fi
       - name: Fail-closed impossible cluster layout
         run: |
           if cargo run --quiet -p alloy-cli --bin alloy -- plan --gpus 256 --tp 2 --pp 8 --dp 16 --ep 7; then
