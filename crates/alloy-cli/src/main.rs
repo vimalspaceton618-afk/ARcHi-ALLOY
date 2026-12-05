@@ -1,0 +1,183 @@
+//! ALLOY-RS: Rust-native experimental training command line.
+use alloy_core::{
+    checkpoint::{self, TrainingState},
+    data::Corpus,
+    error,
+    mesh::MeshPlan,
+    model::{CpuModel, ModelConfig},
+    trainer::{self, evaluate},
+    Result,
+};
+use std::{env, fs, path::{Path, PathBuf}};
+
+const DEMO: &str = include_str!("../../../fixtures/tiny.jsonl");
+
+fn option(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2).find(|pair| pair[0] == flag).map(|pair| pair[1].clone())
+}
+fn needed(args: &[String], flag: &str) -> Result<String> {
+    option(args, flag).ok_or_else(|| error(format!("Missing required {flag}")))
+}
+fn number(args: &[String], flag: &str, default: usize) -> Result<usize> {
+    match option(args, flag) {
+        Some(value) => Ok(value.parse::<usize>().map_err(|_| error(format!("Invalid {flag}")))?),
+        None => Ok(default),
+    }
+}
+fn out_dir(args: &[String]) -> PathBuf {
+    PathBuf::from(option(args, "--out").unwrap_or_else(|| "alloy-run".to_owned()))
+}
+fn reference_config() -> ModelConfig {
+    ModelConfig { vocab_size: 256, context: 4, width: 4, heads: 2, ff_width: 6,
+        layers: 1, experts: 2, top_k: 2 }
+}
+
+fn train_corpus(args: &[String], demo: bool) -> Result<(Corpus, PathBuf)> {
+    let dir = out_dir(args);
+    let context = reference_config().context;
+    let corpus = if demo {
+        Corpus::from_fixture(DEMO, context)?
+    } else {
+        // The exporter is an ADA-Datasets v0.4-integrated *document* adapter.
+        // v0.1 uses byte IDs, NOT the released 32768-token BPE.
+        if !args.iter().any(|a| a == "--experimental-byte-adapter") {
+            return Err(error("Approved data training is blocked until --experimental-byte-adapter is explicitly acknowledged; v0.1 uses byte IDs, not native ADA BPE token IDs"));
+        }
+        let export = PathBuf::from(needed(args, "--export")?);
+        let pin = needed(args, "--pin")?;
+        if !args.iter().any(|a| a == "--governance-reviewed") {
+            return Err(error("Provide --governance-reviewed only after checking active ADA-Datasets release status separately"));
+        }
+        Corpus::from_ada_export(&export, &pin, "train", context)?
+    };
+    Ok((corpus, dir))
+}
+fn run_train(args: &[String], demo: bool) -> Result<()> {
+    let (corpus, dir) = train_corpus(args, demo)?;
+    let steps = number(args, "--steps", 3)?;
+    if steps == 0 || steps > 1000 { return Err(error("CPU oracle requires 1..=1000 steps")); }
+    let checkpoint_path = dir.join("checkpoint.json");
+    fs::create_dir_all(&dir)?;
+    let mut state: TrainingState = if let Some(previous) = option(args, "--resume") {
+        checkpoint::load(Path::new(&previous))?
+    } else {
+        trainer::initialize(&corpus, CpuModel::new(reference_config(), 2026)?, 0.01)?
+    };
+    if state.model.config != reference_config() {
+        return Err(error("Checkpoint architecture differs from CPU oracle configuration"));
+    }
+    let before = evaluate(&state.model, &corpus, 2)?;
+    let losses = trainer::train_to_step(&mut state, &corpus, steps as u64)?;
+    // Only save after successful training. No raw documents are stored.
+    checkpoint::save(&checkpoint_path, &state)?;
+    let after = evaluate(&state.model, &corpus, 2)?;
+    println!("{}", serde_json::json!({
+        "status":"trained_cpu_reference",
+        "steps_total":state.optimizer.step,
+        "steps_executed":losses.len(),
+        "loss_before":before,
+        "loss_after":after,
+        "parameters":state.model.weights.len(),
+        "backend":"rust-cpu-f64-oracle",
+        "checkpoint":checkpoint_path.display().to_string(),
+        "dataset_sha256":state.training_source_sha256,
+        "release_manifest_sha256":state.release_manifest_sha256,
+        "gpu_trained":false,
+        "131b_trained":false
+    }));
+    Ok(())
+}
+fn run_eval(args: &[String]) -> Result<()> {
+    let path = PathBuf::from(needed(args, "--checkpoint")?);
+    let state = checkpoint::load(&path)?;
+    let corpus = if args.iter().any(|a| a == "--demo") {
+        Corpus::from_fixture(DEMO, state.model.config.context)?
+    } else {
+        let dir = PathBuf::from(needed(args, "--export")?);
+        let pin = needed(args, "--pin")?;
+        let split = option(args, "--split").unwrap_or_else(|| "validation".to_owned());
+        if split == "train" {
+            return Err(error("Evaluation requires held-out validation or test split"));
+        }
+        Corpus::from_ada_export(&dir, &pin, &split, state.model.config.context)?
+    };
+    if let Some(ref release) = state.release_manifest_sha256 {
+        if corpus.release_sha256.as_ref() != Some(release) {
+            return Err(error("Evaluation release differs from training checkpoint"));
+        }
+    } else if corpus.release_sha256.is_some() {
+        return Err(error("Synthetic checkpoint cannot silently evaluate on external data"));
+    }
+    let score = evaluate(&state.model, &corpus, 5)?;
+    println!("{}", serde_json::json!({"split":corpus.split,"loss":score,"steps":state.optimizer.step,
+        "release":state.release_manifest_sha256,"backend":"rust-cpu-f64-oracle"}));
+    Ok(())
+}
+fn run_plan(args: &[String]) -> Result<()> {
+    let mesh = MeshPlan {
+        total_devices: number(args, "--gpus", 256)?,
+        tensor: number(args, "--tp", 2)?,
+        pipeline: number(args, "--pp", 8)?,
+        data: number(args, "--dp", 16)?,
+        expert: number(args, "--ep", 8)?,
+    };
+    mesh.validate()?;
+    println!("{}", serde_json::json!({
+        "topology":mesh,
+        "expert_replica_groups":mesh.replication_groups()?,
+        "reference_parameters":ModelConfig::projected_131b_reference_count(),
+        "estimated_raw_training_state_gib":mesh.estimate_state_gib(
+            ModelConfig::projected_131b_reference_count(), 16)?,
+        "topology_only":true,
+        "gpu_memory_fit_verified":false,
+        "distributed_execution_implemented":false
+    }));
+    Ok(())
+}
+fn usage() {
+    println!(r#"ARcHi ALLOY-RS v0.1 — correctness-first Rust training runtime
+Commands:
+  alloy demo [--steps 3] [--out alloy-run] [--resume CHECKPOINT]
+  alloy train --export PRIVATE_DIR --pin SHA64 --governance-reviewed --experimental-byte-adapter [--steps 3] [--out DIR] [--resume CHECKPOINT]
+  alloy eval --checkpoint FILE --demo
+  alloy eval --checkpoint FILE --export PRIVATE_DIR --pin SHA64 [--split validation|test]
+  alloy inspect --checkpoint FILE
+  alloy plan [--gpus 256 --tp 2 --pp 8 --dp 16 --ep 8]
+
+IMPORTANT: v0.1 is a CPU FP64 oracle with genuine TARS-like attention/MoE
+training and checkpoint recovery. It does not run Burn, CUDA, ROCm, NCCL, RCCL,
+FSDP, BF16 or production 131B training. The release document adapter uses byte
+token IDs, not the original ADA-Datasets BPE; governance status must be checked
+in the producer before the explicit private training acknowledgement."#);
+}
+fn run() -> Result<()> {
+    let mut args = env::args().skip(1).collect::<Vec<_>>();
+    if args.is_empty() { usage(); return Ok(()); }
+    let command = args.remove(0);
+    match command.as_str() {
+        "demo" => run_train(&args, true),
+        "train" => run_train(&args, false),
+        "eval" => run_eval(&args),
+        "inspect" => {
+            let state = checkpoint::load(Path::new(&needed(&args, "--checkpoint")?))?;
+            println!("{}", serde_json::json!({
+                "config":state.model.config,
+                "parameters":state.model.weights.len(),
+                "steps":state.optimizer.step,
+                "corpus_sha256":state.training_source_sha256,
+                "release_sha256":state.release_manifest_sha256,
+                "checkpoint_verified":true
+            }));
+            Ok(())
+        },
+        "plan" => run_plan(&args),
+        "-h" | "--help" | "help" => { usage(); Ok(()) },
+        _ => Err(error(format!("Unknown command: {command}"))),
+    }
+}
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("ALLOY error: {err}");
+        std::process::exit(1);
+    }
+}

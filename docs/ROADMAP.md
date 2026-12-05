@@ -1,0 +1,34 @@
+# ALLOY-RS engineering program — gates, not marketing claims
+
+## Stage 0: completed only after CI verifies it
+- Cargo workspace, Rust CPU scalar autodiff, causal-attention/top-k SwiGLU forward and backward, reproducible small training and checkpoint handling.
+- SHA256-checked **ADA-Datasets v0.4 document export adapter**, byte-token oracle only.
+- CI unit, integration and CLI smoke steps. No GPU.
+
+## Stage 1: production-like single-device backend — NOT IMPLEMENTED
+- Introduce version-pinned Burn/CubeCL modules under a separate feature-gated crate.
+- Reproduce Python TARS's exact token IDs, learned positional embedding, RMSNorm epsilon, dropout, routing normalization, auxiliary loss, weight initialization, loss masking and optimizer update.
+- Consume Arrow/Parquet *packed* ADA token blocks using the immutable release tokenizer and masks; no silent BPE conversion.
+- Publish logits/gradients/1-step optimizer checkpoints alongside parameter-diff tolerance metrics.
+- NVIDIA and AMD single-accelerator training with BF16 compute + FP32-sensitive accumulation.
+- Block progression if BF16/FP32 numerical loss is unstable or inference/training mask semantics differ.
+
+## Stage 2: distributed runtime — NOT IMPLEMENTED
+- Rust collective abstraction with tested NCCL and RCCL bindings, no mixed-vendor all-to-all claims.
+- Deterministic process-group construction, all-gather, reduce-scatter, all-reduce, all-to-all, expert zero-token cases.
+- Implement TP, EP, DP/FSDP and pipeline scheduling only after individually passing tests.
+- Validate collective ordering to reject incompatible topology before GPU allocation.
+- Reshard optimizer and model checkpoints; simulate node failures and demonstrate exact data cursor continuation.
+
+## Stage 3: optimized large-model training — NOT IMPLEMENTED
+- Profiling with NVIDIA Nsight and AMD TraceLens.
+- TARS-131B exact *distributed instance* model counting; no assumption of Megatron count parity.
+- Device HBM and interconnect modeling, token budget/data rights gate, durable checkpoint storage.
+- Scale checks at 30M, 300M, 1B, 7B, then 131B; each requires finite gradients, loss and repeatable evaluation.
+- 131B is not financially or technically feasible based only on a static 256-GPU mesh.
+
+## Future VADE research (unproven)
+Verified Adaptive Distributed Execution: trace a formal collective schedule, compare measured memory/traffic, reconfigure only at safe checkpoint boundaries, and test continuity. Adaptive scheduling is prior art; scientifically novel claims require comparisons and independent assessment.
+
+## Accuracy boundaries
+This code is a **CPU TARS-like oracle**. It does not claim the original ADA/TARS code is copied, faithfully ported, or numerically matched. FP64 CPU math is intentionally different from proposed BF16/FP32 GPU training. All GPU features must remain marked as prospective until tests actually execute.
