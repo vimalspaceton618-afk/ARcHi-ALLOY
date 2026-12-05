@@ -23,6 +23,7 @@ jobs:
         with:
           # Fetch the actual branch ref: direct SHA fetch can lag after GitHub API writes.
           ref: ${{ github.head_ref || github.ref_name }}
+          clean: false
       - name: Use stable Rust
         uses: dtolnay/rust-toolchain@stable
         with:
