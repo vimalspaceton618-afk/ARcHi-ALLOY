@@ -12,6 +12,7 @@ use std::{fs, path::Path};
 pub struct Sequence {
     pub input: Vec<usize>,
     pub target: Vec<usize>,
+    pub loss_mask: Vec<bool>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Corpus {
@@ -87,7 +88,7 @@ impl Corpus {
             for start in (0..bytes.len() - context).step_by(context) {
                 let input = bytes[start..start + context].iter().map(|&v| v as usize).collect();
                 let target = bytes[start + 1..start + context + 1].iter().map(|&v| v as usize).collect();
-                sequences.push(Sequence { input, target });
+                sequences.push(Sequence { input, target, loss_mask: vec![true; context] });
                 if sequences.len() > 4096 {
                     return Err(error("CPU oracle dataset too large; use the scalable data backend"));
                 }
