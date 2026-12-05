@@ -10,31 +10,31 @@
 
 Requires stable Rust toolchain (Rust >= 1.85). No GPU is required.
 
-\`\`\`bash
+```bash
 cargo test --workspace
 cargo run -p alloy-cli --bin alloy -- demo --steps 3 --out alloy-run
 cargo run -p alloy-cli --bin alloy -- inspect --checkpoint alloy-run/checkpoint.json
 cargo run -p alloy-cli --bin alloy -- eval --checkpoint alloy-run/checkpoint.json --demo
 cargo run -p alloy-cli --bin alloy -- plan --gpus 256 --tp 2 --pp 8 --dp 16 --ep 8
-\`\`\`
+```
 
-To verify a **separate, governed ADA-Datasets v0.4 export**, run [TARS's governed exporter](https://github.com/vimalspaceton618-afk/ADA/blob/feat/tars-131b-ada-release-integration/Next-gen-src/Tars/notebooks/TARS_131B_End_to_End.ipynb) on private storage. The exporter writes \`export_manifest.json\` and \`train.jsonl\`, \`valid.jsonl\`, \`test.jsonl\`; it pins each split SHA and the authoritative source release SHA. Store both the original verified release and a separately recorded 64-character manifest SHA.
+To verify a **separate, governed ADA-Datasets v0.4 export**, run [TARS's governed exporter](https://github.com/vimalspaceton618-afk/ADA/blob/feat/tars-131b-ada-release-integration/Next-gen-src/Tars/notebooks/TARS_131B_End_to_End.ipynb) on private storage. The exporter writes `export_manifest.json` and `train.jsonl`, `valid.jsonl`, `test.jsonl`; it pins each split SHA and the authoritative source release SHA. Store both the original verified release and a separately recorded 64-character manifest SHA.
 
 **Experimental private document training only** — this is a BYTE-token CPU oracle, not 32768-ID BPE, not source parity, and not approved for production. First verify the ADA-Datasets release is active in its governance status registry. Then invoke:
 
-\`\`\`bash
+```bash
 cargo run -p alloy-cli -- train \
   --export /private/tars/ada_release_export \
   --pin YOUR_VERIFIED_RELEASE_SHA64 \
   --governance-reviewed --experimental-byte-adapter \
   --steps 3 --out /private/alloy-experiment
-\`\`\`
+```
 
-The flags are a required human acknowledgement, **not an independent machine verification of release revocation**; do not replace the ADA-Datasets reader's active-status checks with these flags. Inference/eval on the held-out validation split is provided by \`alloy eval\`. The Rust process checks the export manifest and every exported split SHA before use.
+The flags are a required human acknowledgement, **not an independent machine verification of release revocation**; do not replace the ADA-Datasets reader's active-status checks with these flags. Inference/eval on the held-out validation split is provided by `alloy eval`. The Rust process checks the export manifest and every exported split SHA before use.
 
 ## Real CPU training pipeline
 
-\`\`\`mermaid
+```mermaid
 flowchart TB
     A["Synthetic fixture OR approved ADA-Datasets export"] --> B["SHA256 + split checks"]
     B --> C["Byte tokenizer: 256 IDs (CPU oracle only)"]
@@ -43,18 +43,18 @@ flowchart TB
     E --> F["Gradient clipping + AdamW update"]
     F --> G["SHA-protected atomic checkpoint"]
     G --> H["Resume / validation evaluation"]
-\`\`\`
+```
 
 ## Architecture and code ownership
 
-- \`alloy-core::graph\`: independent scalar autodiff / VJP reference.
-- \`alloy-core::model\`: causal attention + expert routing, Python source parity **not proven**.
-- \`alloy-core::optim\`: deterministic AdamW with optimizer state.
-- \`alloy-core::data\`: controlled, byte-level JSONL export adapter with split/hash checks.
-- \`alloy-core::checkpoint\`: optimizer, weights, cursor and corpus lineage; digest check.
-- \`alloy-core::mesh\`: topology feasibility only; **no collectives executed**.
-- \`alloy-cli\`: train, demo, evaluate, inspect, plan.
-- \`docs/ROADMAP.md\`: exact engineering gates for real Burn/CubeCL, CUDA/ROCm, NCCL/RCCL, TP/PP/EP/DP and 131B.
+- `alloy-core::graph`: independent scalar autodiff / VJP reference.
+- `alloy-core::model`: causal attention + expert routing, Python source parity **not proven**.
+- `alloy-core::optim`: deterministic AdamW with optimizer state.
+- `alloy-core::data`: controlled, byte-level JSONL export adapter with split/hash checks.
+- `alloy-core::checkpoint`: optimizer, weights, cursor and corpus lineage; digest check.
+- `alloy-core::mesh`: topology feasibility only; **no collectives executed**.
+- `alloy-cli`: train, demo, evaluate, inspect, plan.
+- `docs/ROADMAP.md`: exact engineering gates for real Burn/CubeCL, CUDA/ROCm, NCCL/RCCL, TP/PP/EP/DP and 131B.
 
 ## Security and data integrity
 
