@@ -1,0 +1,102 @@
+//! Checked, atomically written CPU checkpoints with optimizer + cursor state.
+//! This is a single-process reference, NOT a distributed checkpoint format.
+use crate::{data::sha256, error, model::CpuModel, optim::AdamW, Result};
+use serde::{Deserialize, Serialize};
+use std::{fs, io::Write, path::Path};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TrainingState {
+    pub model: CpuModel,
+    pub optimizer: AdamW,
+    pub processed_sequences: u64,
+    pub training_source_sha256: String,
+    pub release_manifest_sha256: Option<String>,
+}
+impl TrainingState {
+    pub fn validate(&self) -> Result<()> {
+        self.model.validate()?;
+        self.optimizer.validate(self.model.weights.len())?;
+        if self.processed_sequences != self.optimizer.step {
+            return Err(error("Training cursor and optimizer step disagree"));
+        }
+        if self.training_source_sha256.len() != 64 { return Err(error("Invalid corpus SHA pin")); }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Envelope {
+    format: String,
+    payload_sha256: String,
+    payload: TrainingState,
+}
+pub fn save(path: &Path, state: &TrainingState) -> Result<()> {
+    state.validate()?;
+    let serialized = serde_json::to_vec(state)?;
+    let envelope = Envelope {
+        format: "alloy-cpu-checkpoint-v1".to_owned(),
+        payload_sha256: sha256(&serialized),
+        payload: state.clone(),
+    };
+    let encoded = serde_json::to_vec_pretty(&envelope)?;
+    let parent = path.parent().ok_or_else(|| error("Checkpoint requires a parent directory"))?;
+    fs::create_dir_all(parent)?;
+    let unique = format!("{}.{}.tmp", path.file_name().unwrap_or_default().to_string_lossy(),
+                         std::process::id());
+    let temp = parent.join(unique);
+    {
+        let mut stream = fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        if let Err(e) = (|| -> std::io::Result<()> {
+            stream.write_all(&encoded)?;
+            stream.sync_all()?;
+            Ok(())
+        })() {
+            let _ = fs::remove_file(&temp);
+            return Err(e.into());
+        }
+    }
+    if let Err(e) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+pub fn load(path: &Path) -> Result<TrainingState> {
+    if path.is_symlink() { return Err(error("Symlinked checkpoint not allowed")); }
+    let envelope: Envelope = serde_json::from_slice(&fs::read(path)?)?;
+    if envelope.format != "alloy-cpu-checkpoint-v1" {
+        return Err(error("Unsupported checkpoint schema"));
+    }
+    let digest = sha256(&serde_json::to_vec(&envelope.payload)?);
+    if digest != envelope.payload_sha256 {
+        return Err(error("Checkpoint integrity failure"));
+    }
+    envelope.payload.validate()?;
+    Ok(envelope.payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ModelConfig;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    #[test]
+    fn checkpoint_roundtrip_and_corruption_detected() {
+        let cfg = ModelConfig { vocab_size: 8, context: 2, width: 2, heads: 1,
+            ff_width: 3, layers: 1, experts: 2, top_k: 1 };
+        let model = CpuModel::new(cfg, 123).unwrap();
+        let optimizer = AdamW::new(model.weights.len(), 0.001).unwrap();
+        let state = TrainingState { model, optimizer, processed_sequences: 0,
+            training_source_sha256: "0".repeat(64), release_manifest_sha256: None };
+        let path = std::env::temp_dir().join(format!("alloy-checkpoint-{}.json", SystemTime::now()
+            .duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        save(&path, &state).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.model.weights, state.model.weights);
+        let mut altered = fs::read_to_string(&path).unwrap();
+        altered = altered.replacen("\"payload_sha256\": \"", "\"payload_sha256\": \"0", 1);
+        fs::write(&path, altered).unwrap();
+        assert!(load(&path).is_err());
+        fs::remove_file(path).unwrap();
+    }
+}
