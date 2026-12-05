@@ -1,0 +1,43 @@
+name: ALLOY Rust integrity
+
+on:
+  push:
+    branches: ["main", "feat/**"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cpu-reference:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check toolchain
+        run: rustc --version && cargo --version
+      - name: Format Rust locally in ephemeral CI checkout
+        run: cargo fmt --all
+      - name: Compile workspace and Rust tests
+        run: cargo test --workspace --all-targets --verbose
+      - name: Lint Rust
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: End-to-end tiny MoE CPU training
+        run: |
+          cargo run --quiet -p alloy-cli --bin alloy -- demo --steps 2 --out /tmp/alloy-demo
+          cargo run --quiet -p alloy-cli --bin alloy -- inspect --checkpoint /tmp/alloy-demo/checkpoint.json
+          cargo run --quiet -p alloy-cli --bin alloy -- eval --checkpoint /tmp/alloy-demo/checkpoint.json --demo
+          cargo run --quiet -p alloy-cli --bin alloy -- demo --steps 3 --out /tmp/alloy-demo --resume /tmp/alloy-demo/checkpoint.json
+          cargo run --quiet -p alloy-cli --bin alloy -- plan --gpus 256 --tp 2 --pp 8 --dp 16 --ep 8
+      - name: Fail-closed impossible cluster layout
+        run: |
+          if cargo run --quiet -p alloy-cli --bin alloy -- plan --gpus 256 --tp 2 --pp 8 --dp 16 --ep 7; then
+            echo "ERROR: invalid expert topology unexpectedly accepted"
+            exit 1
+          fi
