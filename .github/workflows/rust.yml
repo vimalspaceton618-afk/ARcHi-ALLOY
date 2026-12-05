@@ -16,7 +16,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Initialize Git with SHA-256 object format
-        run: git init --object-format=sha256 .
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY"
       - uses: actions/checkout@v4
         with:
           # Fetch the actual branch ref: direct SHA fetch can lag after GitHub API writes.
