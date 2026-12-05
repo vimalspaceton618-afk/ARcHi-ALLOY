@@ -130,9 +130,16 @@ impl CpuModel {
         Ok(())
     }
     pub fn loss_and_grad(&self, tokens: &[usize], targets: &[usize]) -> Result<(f64, Vec<f64>)> {
+        self.loss_and_grad_masked(tokens, targets, &vec![true; tokens.len()])
+    }
+    /// Only active next-token targets contribute to cross-entropy. Masked positions
+    /// remain in the causal context but contribute no direct target loss.
+    pub fn loss_and_grad_masked(&self, tokens: &[usize], targets: &[usize], mask: &[bool]) -> Result<(f64, Vec<f64>)> {
         self.validate()?;
         let c = &self.config;
-        if tokens.len() != targets.len() || tokens.is_empty() || tokens.len() > c.context
+        if tokens.len() != targets.len() || mask.len() != tokens.len()
+            || !mask.iter().any(|&active| active)
+            || tokens.is_empty() || tokens.len() > c.context
             || tokens.iter().chain(targets.iter()).any(|&id| id >= c.vocab_size) {
             return Err(error("Invalid token sequence, target or context length"));
         }
@@ -216,6 +223,7 @@ impl CpuModel {
         }
         let mut total_loss = t.leaf(0.0);
         for (position, state) in hidden.iter().enumerate() {
+            if !mask[position] { continue; }
             let normalized = rms_norm(&mut t, state, &w, layout.last_norm);
             let mut logits = Vec::with_capacity(c.vocab_size);
             for token in 0..c.vocab_size {
@@ -240,7 +248,8 @@ impl CpuModel {
             let ce = t.sub(lse, logits[targets[position]]);
             total_loss = t.add(total_loss, ce);
         }
-        let avg = t.scale(total_loss, 1.0 / tokens.len() as f64);
+        let active_targets = mask.iter().filter(|&&active| active).count();
+        let avg = t.scale(total_loss, 1.0 / active_targets as f64);
         let loss = t.value(avg);
         if !loss.is_finite() { return Err(error("Non-finite loss")); }
         t.backward(avg);
@@ -250,6 +259,9 @@ impl CpuModel {
     }
     pub fn loss(&self, tokens: &[usize], targets: &[usize]) -> Result<f64> {
         Ok(self.loss_and_grad(tokens, targets)?.0)
+    }
+    pub fn loss_masked(&self, tokens: &[usize], targets: &[usize], mask: &[bool]) -> Result<f64> {
+        Ok(self.loss_and_grad_masked(tokens, targets, mask)?.0)
     }
 }
 
@@ -312,6 +324,23 @@ mod tests {
         assert!(loss.is_finite() && loss > 0.0);
         assert_eq!(grad.len(), model.weights.len());
         assert!(grad.iter().any(|g| g.abs() > 1e-12));
+    }
+    #[test]
+    fn masked_targets_do_not_change_loss_or_gradients() {
+        let config = ModelConfig { vocab_size: 16, context: 3, width: 4, heads: 2,
+            ff_width: 5, layers: 1, experts: 3, top_k: 2 };
+        let model = CpuModel::new(config, 2026).unwrap();
+        let (loss, grad) = model.loss_and_grad_masked(&[1, 2, 3], &[4, 5, 6], &[true, false, true]).unwrap();
+        let (alternative, alt_grad) = model.loss_and_grad_masked(
+            &[1, 2, 3], &[4, 15, 6], &[true, false, true]).unwrap();
+        assert_eq!(loss, alternative);
+        assert_eq!(grad, alt_grad);
+        let unmasked = model.loss_and_grad(&[1, 2, 3], &[4, 5, 6]).unwrap();
+        let all_true = model.loss_and_grad_masked(
+            &[1, 2, 3], &[4, 5, 6], &[true, true, true]).unwrap();
+        assert_eq!(unmasked, all_true);
+        assert!(model.loss_and_grad_masked(&[1, 2, 3], &[4, 5, 6], &[false, false, false]).is_err());
+        assert!(model.loss_and_grad_masked(&[1, 2, 3], &[4, 5, 6], &[true]).is_err());
     }
     #[test]
     fn invalid_configuration_rejected() {

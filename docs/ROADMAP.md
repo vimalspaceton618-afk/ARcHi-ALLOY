@@ -5,10 +5,16 @@
 - SHA256-checked **ADA-Datasets v0.4 document export adapter**, byte-token oracle only.
 - CI unit, integration and CLI smoke steps. No GPU.
 
+## Stage 0.2: packed BPE training bridge — CPU ONLY
+- Official ADA-Datasets v0.4 TrainingRelease loader exports immutable verified packed token IDs and loss masks, no document text.
+- Rust independently verifies export SHA, release SHA, tokenizer ID ranges, masks and all split checksums; current release status is checked via official Python governance API.
+- Tiny FP64 Rust model trains with masked cross-entropy; production 32768-vocab data is intentionally rejected.
+- End-to-end fixture CI required to mark this stage verified.
+
 ## Stage 1: production-like single-device backend — NOT IMPLEMENTED
 - Introduce version-pinned Burn/CubeCL modules under a separate feature-gated crate.
 - Reproduce Python TARS's exact token IDs, learned positional embedding, RMSNorm epsilon, dropout, routing normalization, auxiliary loss, weight initialization, loss masking and optimizer update.
-- Consume Arrow/Parquet *packed* ADA token blocks using the immutable release tokenizer and masks; no silent BPE conversion.
+- Consume Arrow/Parquet *packed* ADA token blocks via native Rust streaming, without staging large JSONL datasets; no silent BPE conversion.
 - Publish logits/gradients/1-step optimizer checkpoints alongside parameter-diff tolerance metrics.
 - NVIDIA and AMD single-accelerator training with BF16 compute + FP32-sensitive accumulation.
 - Block progression if BF16/FP32 numerical loss is unstable or inference/training mask semantics differ.

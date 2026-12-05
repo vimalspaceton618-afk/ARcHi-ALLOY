@@ -2,7 +2,7 @@
 
 **Adaptive Learning, Orchestration & Yield Engine.** A Rust-first, correctness-led training runtime for [ARcHi's ADA and TARS research](https://github.com/vimalspaceton618-afk/ADA).
 
-> **Current status: v0.1 experimental CPU research implementation, not a 131B GPU training stack.**
+> **Current status: v0.2 experimental CPU research implementation, not a 131B GPU training stack.**
 >
 > This repository contains a real, self-contained *tiny* causal language model: multi-head causal self-attention, learned position/token embeddings, RMSNorm, top-k SwiGLU experts, weighted routing, tied output embeddings, reverse-mode autodiff, next-token cross-entropy, gradient clipping, AdamW, training/evaluation, dataset checksums, topology validation and checkpoint/restart. It is deliberately tiny and FP64 on CPU to provide an independent correctness reference for a future accelerated implementation. It has NOT been proven source-equivalent to Python TARS.
 
@@ -32,6 +32,62 @@ cargo run -p alloy-cli -- train \
 
 The flags are a required human acknowledgement, **not an independent machine verification of release revocation**; do not replace the ADA-Datasets reader's active-status checks with these flags. Inference/eval on the held-out validation split is provided by `alloy eval`. The Rust process checks the export manifest and every exported split SHA before use.
 
+## v0.2: actual governed ADA-Datasets BPE packed blocks
+
+The old command `alloy train` is a **byte-token experiment** retained for
+backward compatibility. The new path keeps ADA-Datasets' actual **token IDs,
+padding/BOS loss masks, deterministic train/validation/test splits and
+tokenizer SHA**. It uses the official ADA-Datasets v0.4 Python reader for
+governance and Parquet preprocessing, and the Rust runtime for validation and
+CPU masked-loss training. This is an explicit boundary, **not a second curator**.
+
+Install the producer from a reviewed ADA-Datasets commit:
+
+```bash
+python -m pip install -e '/path/to/ADA-Datasets[release]'
+```
+
+From an already-published, active and independently pinned private release:
+
+```bash
+python tools/export_ada_packed.py \
+  --release-dir /private/ada-release \
+  --release-sha256 ADA_RELEASE_SHA64 \
+  --status /private/ada-status.json \
+  --output /private/alloy-packed
+```
+
+Record the printed **export_manifest_sha256** separately. The source release SHA
+and export SHA must both be provided to the Rust reader; the original release
+must remain active. Example commands:
+
+```bash
+cargo run -p alloy-cli -- packed-inspect \
+  --export /private/alloy-packed \
+  --pin ADA_RELEASE_SHA64 --export-sha EXPORT_MANIFEST_SHA64 \
+  --status /private/ada-status.json
+
+cargo run -p alloy-cli -- train-packed \
+  --export /private/alloy-packed \
+  --pin ADA_RELEASE_SHA64 --export-sha EXPORT_MANIFEST_SHA64 \
+  --status /private/ada-status.json \
+  --steps 1 --out /private/alloy-packed-checkpoint
+
+cargo run -p alloy-cli -- eval-packed \
+  --checkpoint /private/alloy-packed-checkpoint/checkpoint.json \
+  --export /private/alloy-packed \
+  --pin ADA_RELEASE_SHA64 --export-sha EXPORT_MANIFEST_SHA64 \
+  --status /private/ada-status.json --split validation
+```
+
+On Windows, append `--python python` to the Rust commands. Production-sized
+vocabulary or sequence lengths are rejected: the FP64 scalar-graph CPU oracle
+currently accepts only vocabulary <= 512 and context <= 32 and limits total
+release size. A 32768-vocabulary TARS model **cannot yet train in ALLOY-RS**.
+The training source architecture is TARS-*like*; Python TARS numerical parity
+is still unverified. This loader does not yet stream huge Parquet releases.
+For continued Codex work, read [AGENTS.md](AGENTS.md).
+
 ## Real CPU training pipeline
 
 ```mermaid
@@ -50,7 +106,9 @@ flowchart TB
 - `alloy-core::graph`: independent scalar autodiff / VJP reference.
 - `alloy-core::model`: causal attention + expert routing, Python source parity **not proven**.
 - `alloy-core::optim`: deterministic AdamW with optimizer state.
-- `alloy-core::data`: controlled, byte-level JSONL export adapter with split/hash checks.
+- `alloy-core::data`: legacy byte-level JSONL experiment and its corpus representation.
+- `alloy-core::packed`: authoritative BPE-ID packed JSONL adapter with all-split hash, tokenizer and mask checks.
+- `tools/export_ada_packed.py`: official ADA-Datasets v0.4 verified token-block export.
 - `alloy-core::checkpoint`: optimizer, weights, cursor and corpus lineage; digest check.
 - `alloy-core::mesh`: topology feasibility only; **no collectives executed**.
 - `alloy-cli`: train, demo, evaluate, inspect, plan.
@@ -58,10 +116,10 @@ flowchart TB
 
 ## Security and data integrity
 
-Private data and production checkpoints are ignored in Git. Never commit policies, credentials or raw corpus documents. Governance and rights checks stay in ADA-Datasets; this repository validates only the signed-off exported documents and separately supplied SHA pin. SHA-256 is **integrity evidence, not a signature or authorization**. The CPU checkpoint is intended for non-adversarial single-process experiments; the distributed checkpoint format and hardening are future work. No auto-execution of arbitrary GPU jobs.
+Private data and production checkpoints are ignored in Git. Never commit policies, credentials or raw corpus documents. Governance and rights checks stay in ADA-Datasets; the packed path verifies the original release SHA plus a separately recorded export-manifest SHA, and invokes the official governance check before training and checkpoint publication. A local SHA does not independently establish the origin or rights of exported data. SHA-256 is **integrity evidence, not a signature or authorization**. The CPU checkpoint is intended for non-adversarial single-process experiments; the distributed checkpoint format and hardening are future work. No auto-execution of arbitrary GPU jobs.
 
-## Non-goals of v0.1
+## Non-goals of v0.2
 
-No CUDA or ROCm kernels, no collective communication, no real distributed training, no BF16, no Mamba architecture, no native BPE-ID packing, no GPU optimizer sharding, no distributed recovery, no true 131B training. We do not describe these as completed. Development must pass numerical parity and fault-injection gates before larger stages.
+No CUDA or ROCm kernels, no collective communication, no real distributed training, no BF16, no Mamba architecture, no production-scale native Arrow/Parquet streaming, no GPU optimizer sharding, no distributed recovery, no true 131B training. We do not describe these as completed. Development must pass numerical parity and fault-injection gates before larger stages.
 
 Licensed Apache-2.0. No claim of novel or patentable techniques is established by this implementation.

@@ -1,0 +1,43 @@
+# Codex engineering instructions for ARcHi ALLOY-RS
+
+This repository is a Rust-first foundation-model research-training runtime.
+Do not claim GPU, distributed, BF16, CUDA, ROCm or 131B training until
+implemented, benchmarked and independently validated.
+
+## Existing implementation
+- Tiny FP64 CPU TARS-like attention + top-K SwiGLU MoE, scalar autodiff, AdamW,
+  masked next-token loss, checkpoint/restart and CLI.
+- ADA-Datasets v0.4 remains the authority for source rights, deterministic
+  splits, packing, original BPE tokenizer IDs, benchmark holdouts and governance.
+- tools/export_ada_packed.py uses the official verified TrainingRelease reader
+  and emits immutable token IDs and loss masks only (no raw training documents).
+- Rust packed.rs verifies a separately pinned export SHA and source release SHA,
+  token ranges, special-token masks, all split digests and active target counts.
+- Rust CLI invokes official ADA governance checks before training and again
+  before checkpoint publication; this uses Python only as a verification bridge.
+- The CPU oracle is deliberately limited to context 32 and vocabulary 512.
+  Reject larger inputs; never silently remap original ADA token IDs.
+
+## Invariants and validation
+1. Inspect current source in main and reproduce failures before changing code.
+2. Run cargo fmt --all -- --check, cargo test --workspace --all-targets,
+   and cargo clippy --workspace --all-targets -- -D warnings.
+3. Run GitHub Actions' synthetic ADA release export and packed-token training.
+4. Validation and test splits must never enter the optimizer training loop.
+5. Private input data, credentials and training weights never enter Git history.
+6. Do not launch paid GPUs or large jobs without operator approval.
+7. Do not merge while current-head CI is failing or incomplete.
+8. Use a feature branch, review diff, and squash merge passing PRs.
+
+## Next implementation milestone
+- Numerical forward/backward parity against the actual Python TARS neural
+  source, especially layer layout, RMSNorm, MoE routing and auxiliary loss.
+- Scalable Rust Arrow/Parquet reader for complete immutable ADA v0.4 packed
+  releases without reading entire shards into memory.
+- Feature-gated Burn/CubeCL GPU backend with CPU parity, then NVIDIA CUDA and
+  AMD ROCm benchmarks. BF16/FP32 and expert-parallel collectives only after
+  hardware tests and deterministic restart verification.
+- Explicit TP/PP/EP/DP ownership semantics and failure-injected communication.
+
+131,687,321,600 is the projected TARS source parameter formula, not a
+verified ALLOY distributed model count or trained checkpoint.
