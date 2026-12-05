@@ -16,6 +16,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Fetch the actual branch ref: direct SHA fetch can lag after GitHub API writes.
+          ref: ${{ github.head_ref || github.ref_name }}
       - name: Use stable Rust
         uses: dtolnay/rust-toolchain@stable
         with:
