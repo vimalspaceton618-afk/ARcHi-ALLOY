@@ -41,7 +41,7 @@ pub fn save(path: &Path, state: &TrainingState) -> Result<()> {
     let encoded = serde_json::to_vec_pretty(&envelope)?;
     let parent = path.parent().ok_or_else(|| error("Checkpoint requires a parent directory"))?;
     fs::create_dir_all(parent)?;
-    let unique = format!("{}.{}.tmp", path.file_name().unwrap_or_default().to_string_lossy(),
+    let unique = format!("{}.{}.tmp", path.file_name().and_then(|s| s.to_str()).unwrap_or("checkpoint"),
                          std::process::id());
     let temp = parent.join(unique);
     {
