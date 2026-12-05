@@ -4,11 +4,12 @@ use alloy_core::{
     data::Corpus,
     error,
     mesh::MeshPlan,
+    packed,
     model::{CpuModel, ModelConfig},
     trainer::{self, evaluate},
     Result,
 };
-use std::{env, fs, path::{Path, PathBuf}};
+use std::{env, fs, path::{Path, PathBuf}, process::Command};
 
 const DEMO: &str = include_str!("../../../fixtures/tiny.jsonl");
 
@@ -134,6 +135,110 @@ fn run_plan(args: &[String]) -> Result<()> {
     }));
     Ok(())
 }
+
+fn verify_ada_governance(args: &[String], release_pin: &str) -> Result<()> {
+    let status = PathBuf::from(needed(args, "--status")?);
+    if !status.is_file() || status.is_symlink() {
+        return Err(error("ADA governance status file is missing or unsafe"));
+    }
+    // The authoritative Python ADA-Datasets governance implementation is
+    // deliberately reused, not reimplemented from an incomplete Rust guess.
+    let python = option(args, "--python").unwrap_or_else(|| "python3".to_owned());
+    let script = "import sys; from pathlib import Path; \
+        from ada_datasets.release_governance import assert_release_active; \
+        assert_release_active(Path(sys.argv[1]),sys.argv[2])";
+    let result = Command::new(python).arg("-c").arg(script)
+        .arg(&status).arg(release_pin).status()?;
+    if !result.success() {
+        return Err(error("ADA release is inactive, quarantined, or its status cannot be verified"));
+    }
+    Ok(())
+}
+
+fn packed_args(args: &[String], split: &str) -> Result<(Corpus, packed::PackedInfo)> {
+    let pin = needed(args, "--pin")?;
+    let export_sha = needed(args, "--export-sha")?;
+    verify_ada_governance(args, &pin)?;
+    let root = PathBuf::from(needed(args, "--export")?);
+    packed::load(&root, &pin, &export_sha, split)
+}
+
+fn packed_reference_config(info: &packed::PackedInfo) -> ModelConfig {
+    ModelConfig {
+        vocab_size: info.vocab_size, context: info.sequence_length,
+        width: 2, heads: 1, ff_width: 3, layers: 1, experts: 2, top_k: 1,
+    }
+}
+
+fn run_packed_inspect(args: &[String]) -> Result<()> {
+    let split = option(args, "--split").unwrap_or_else(|| "train".to_owned());
+    let (_, summary) = packed_args(args, &split)?;
+    println!("{}", serde_json::to_string_pretty(&summary)?);
+    Ok(())
+}
+
+fn run_packed_train(args: &[String]) -> Result<()> {
+    let (corpus, summary) = packed_args(args, "train")?;
+    let steps = number(args, "--steps", 1)?;
+    if !(1..=1000).contains(&steps) {
+        return Err(error("Packed CPU oracle requires 1..=1000 steps"));
+    }
+    let expected = packed_reference_config(&summary);
+    expected.validate()?;
+    let dir = out_dir(args);
+    let mut state: TrainingState = if let Some(resume) = option(args, "--resume") {
+        checkpoint::load(Path::new(&resume))?
+    } else {
+        trainer::initialize(&corpus, CpuModel::new(expected.clone(), 2026)?, 0.005)?
+    };
+    if state.model.config != expected {
+        return Err(error("Resume checkpoint does not match packed BPE vocabulary/context"));
+    }
+    let before = evaluate(&state.model, &corpus, 1)?;
+    let losses = trainer::train_to_step(&mut state, &corpus, steps as u64)?;
+    // Ensure an in-flight release quarantine cannot silently become a checkpoint.
+    verify_ada_governance(args, &summary.release_manifest_sha256)?;
+    fs::create_dir_all(&dir)?;
+    let checkpoint_path = dir.join("checkpoint.json");
+    checkpoint::save(&checkpoint_path, &state)?;
+    let after = evaluate(&state.model, &corpus, 1)?;
+    println!("{}", serde_json::json!({
+        "status": "trained_cpu_packed_bpe_reference",
+        "backend": "rust-cpu-f64-oracle",
+        "steps": state.optimizer.step,
+        "steps_executed": losses.len(),
+        "loss_before": before,
+        "loss_after": after,
+        "tokens_vocab": summary.vocab_size,
+        "context": summary.sequence_length,
+        "tokenizer_sha256": summary.tokenizer_sha256,
+        "release_sha256": summary.release_manifest_sha256,
+        "export_manifest_sha256": summary.export_manifest_sha256,
+        "checkpoint": checkpoint_path.display().to_string(),
+        "cuda_or_rocm": false,
+        "source_tars_parity_proven": false
+    }));
+    Ok(())
+}
+
+fn run_packed_eval(args: &[String]) -> Result<()> {
+    let split = option(args, "--split").unwrap_or_else(|| "validation".to_owned());
+    if split == "train" { return Err(error("Packed evaluation must use validation or test")); }
+    let state = checkpoint::load(Path::new(&needed(args, "--checkpoint")?))?;
+    let (corpus, summary) = packed_args(args, &split)?;
+    if state.release_manifest_sha256.as_deref() != Some(summary.release_manifest_sha256.as_str())
+        || state.model.config != packed_reference_config(&summary) {
+        return Err(error("Packed evaluation checkpoint/architecture/release mismatch"));
+    }
+    println!("{}", serde_json::json!({
+        "split": split,
+        "loss": evaluate(&state.model, &corpus, 2)?,
+        "steps": state.optimizer.step,
+        "release_sha256": summary.release_manifest_sha256
+    }));
+    Ok(())
+}
+
 fn usage() {
     println!(r#"ARcHi ALLOY-RS v0.1 — correctness-first Rust training runtime
 Commands:
@@ -143,12 +248,17 @@ Commands:
   alloy eval --checkpoint FILE --export PRIVATE_DIR --pin SHA64 [--split validation|test]
   alloy inspect --checkpoint FILE
   alloy plan [--gpus 256 --tp 2 --pp 8 --dp 16 --ep 8]
+  alloy packed-inspect --export DIR --pin ADA_SHA --export-sha EXPORT_SHA --status REGISTRY [--split train|validation|test]
+  alloy train-packed --export DIR --pin ADA_SHA --export-sha EXPORT_SHA --status REGISTRY [--steps 1] [--out DIR] [--resume FILE]
+  alloy eval-packed --checkpoint FILE --export DIR --pin ADA_SHA --export-sha EXPORT_SHA --status REGISTRY [--split validation|test]
+  (On Windows use --python python; Linux defaults to python3)
 
 IMPORTANT: v0.1 is a CPU FP64 oracle with genuine TARS-like attention/MoE
 training and checkpoint recovery. It does not run Burn, CUDA, ROCm, NCCL, RCCL,
 FSDP, BF16 or production 131B training. The release document adapter uses byte
-token IDs, not the original ADA-Datasets BPE; governance status must be checked
-in the producer before the explicit private training acknowledgement."#);
+token IDs in the original document adapter. Packed commands use approved BPE
+IDs, masked loss and live ADA release-governance verification through Python. Neither
+path is a production 131B/GPU trainer."#);
 }
 fn run() -> Result<()> {
     let mut args = env::args().skip(1).collect::<Vec<_>>();
@@ -171,6 +281,9 @@ fn run() -> Result<()> {
             Ok(())
         },
         "plan" => run_plan(&args),
+        "packed-inspect" => run_packed_inspect(&args),
+        "train-packed" => run_packed_train(&args),
+        "eval-packed" => run_packed_eval(&args),
         "-h" | "--help" | "help" => { usage(); Ok(()) },
         _ => Err(error(format!("Unknown command: {command}"))),
     }
