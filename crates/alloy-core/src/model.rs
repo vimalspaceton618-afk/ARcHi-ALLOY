@@ -160,10 +160,10 @@ impl CpuModel {
                 for head in 0..c.heads {
                     let offset = head * head_width;
                     let mut scores = Vec::new();
-                    for earlier in 0..=position {
+                    for key_row in ks.iter().take(position + 1) {
                         let mut dot = t.leaf(0.0);
                         for j in 0..head_width {
-                            let pair = t.mul(qs[position][offset + j], ks[earlier][offset + j]);
+                            let pair = t.mul(qs[position][offset + j], key_row[offset + j]);
                             dot = t.add(dot, pair);
                         }
                         scores.push(t.scale(dot, 1.0 / (head_width as f64).sqrt()));
