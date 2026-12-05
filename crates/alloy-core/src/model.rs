@@ -229,12 +229,14 @@ impl CpuModel {
             let max = logits.iter().map(|&id| t.value(id)).fold(f64::NEG_INFINITY, f64::max);
             let mut denom = t.leaf(0.0);
             for &logit in &logits {
-                let centered = t.sub(logit, t.leaf(max)); // constant max: log-sum-exp stabilization
+                let constant = t.leaf(max);
+                let centered = t.sub(logit, constant); // log-sum-exp stabilization
                 let exponential = t.exp(centered);
                 denom = t.add(denom, exponential);
             }
             let log_denom = t.ln(denom);
-            let lse = t.add(log_denom, t.leaf(max));
+            let offset = t.leaf(max);
+            let lse = t.add(log_denom, offset);
             let ce = t.sub(lse, logits[targets[position]]);
             total_loss = t.add(total_loss, ce);
         }
