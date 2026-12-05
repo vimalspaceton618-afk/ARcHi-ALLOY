@@ -10,6 +10,7 @@ pub mod graph;
 pub mod mesh;
 pub mod model;
 pub mod optim;
+pub mod packed;
 pub mod trainer;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
