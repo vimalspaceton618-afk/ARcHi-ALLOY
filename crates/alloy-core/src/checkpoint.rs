@@ -28,7 +28,7 @@ impl TrainingState {
 struct Envelope {
     format: String,
     payload_sha256: String,
-    payload: TrainingState,
+    payload_json: String,
 }
 pub fn save(path: &Path, state: &TrainingState) -> Result<()> {
     state.validate()?;
@@ -36,7 +36,7 @@ pub fn save(path: &Path, state: &TrainingState) -> Result<()> {
     let envelope = Envelope {
         format: "alloy-cpu-checkpoint-v1".to_owned(),
         payload_sha256: sha256(&serialized),
-        payload: state.clone(),
+        payload_json: String::from_utf8(serialized)?, 
     };
     let encoded = serde_json::to_vec_pretty(&envelope)?;
     let parent = path.parent().ok_or_else(|| error("Checkpoint requires a parent directory"))?;
@@ -67,12 +67,13 @@ pub fn load(path: &Path) -> Result<TrainingState> {
     if envelope.format != "alloy-cpu-checkpoint-v1" {
         return Err(error("Unsupported checkpoint schema"));
     }
-    let digest = sha256(&serde_json::to_vec(&envelope.payload)?);
+    let digest = sha256(envelope.payload_json.as_bytes());
     if digest != envelope.payload_sha256 {
         return Err(error("Checkpoint integrity failure"));
     }
-    envelope.payload.validate()?;
-    Ok(envelope.payload)
+    let state: TrainingState = serde_json::from_str(&envelope.payload_json)?;
+    state.validate()?;
+    Ok(state)
 }
 
 #[cfg(test)]
