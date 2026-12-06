@@ -155,6 +155,8 @@ pub fn load(root: &Path, release_pin: &str, export_pin: &str,
                 sequences,
                 corpus_sha256: expected_sha.to_string(),
                 release_sha256: Some(release_pin.to_string()),
+                tokenizer_sha256: Some(tokenizer_pin.to_string()),
+                export_manifest_sha256: Some(export_pin.to_string()),
                 split: name.to_string(),
             });
         }

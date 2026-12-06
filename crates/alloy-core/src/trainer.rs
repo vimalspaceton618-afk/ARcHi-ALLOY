@@ -8,14 +8,22 @@ pub fn initialize(corpus: &Corpus, model: CpuModel, lr: f64) -> Result<TrainingS
     let optimizer = AdamW::new(model.weights.len(), lr)?;
     Ok(TrainingState { model, optimizer, processed_sequences: 0,
         training_source_sha256: corpus.corpus_sha256.clone(),
-        release_manifest_sha256: corpus.release_sha256.clone() })
+        release_manifest_sha256: corpus.release_sha256.clone(),
+        tokenizer_sha256: corpus.tokenizer_sha256.clone(),
+        export_manifest_sha256: corpus.export_manifest_sha256.clone() })
 }
-pub fn train_to_step(state: &mut TrainingState, corpus: &Corpus, target_step: u64) -> Result<Vec<f64>> {
+pub fn verify_source(state: &TrainingState, corpus: &Corpus) -> Result<()> {
     state.validate()?;
     if state.training_source_sha256 != corpus.corpus_sha256
-        || state.release_manifest_sha256 != corpus.release_sha256 {
-        return Err(error("Training corpus or immutable release changed since checkpoint"));
+        || state.release_manifest_sha256 != corpus.release_sha256
+        || state.tokenizer_sha256 != corpus.tokenizer_sha256
+        || state.export_manifest_sha256 != corpus.export_manifest_sha256 {
+        return Err(error("Checkpoint dataset, tokenizer or immutable export changed"));
     }
+    Ok(())
+}
+pub fn train_to_step(state: &mut TrainingState, corpus: &Corpus, target_step: u64) -> Result<Vec<f64>> {
+    verify_source(state, corpus)?;
     if corpus.split != "train" && corpus.split != "synthetic-fixture" {
         return Err(error("Validation/test data cannot be used for training"));
     }
@@ -25,8 +33,9 @@ pub fn train_to_step(state: &mut TrainingState, corpus: &Corpus, target_step: u6
     let mut losses = Vec::new();
     while state.optimizer.step < target_step {
         let sample = &corpus.sequences[(state.processed_sequences as usize) % corpus.sequences.len()];
-        let (loss, gradients) = state.model.loss_and_grad_masked(&sample.input, &sample.target, &sample.loss_mask)?;
-        state.optimizer.update(&mut state.model, &gradients, 1.0)?;
+        let (loss, gradients, present) = state.model.loss_and_grad_masked_with_activity(
+            &sample.input, &sample.target, &sample.loss_mask)?;
+        state.optimizer.update_with_activity(&mut state.model, &gradients, &present, 1.0)?;
         state.processed_sequences += 1;
         losses.push(loss);
     }
@@ -36,10 +45,14 @@ pub fn evaluate(model: &CpuModel, corpus: &Corpus, max_sequences: usize) -> Resu
     if max_sequences == 0 || corpus.sequences.is_empty() { return Err(error("Empty evaluation")); }
     let sample_count = max_sequences.min(corpus.sequences.len());
     let mut total = 0.0;
+    let mut supervised = 0usize;
     for row in corpus.sequences.iter().take(sample_count) {
-        total += model.loss_masked(&row.input, &row.target, &row.loss_mask)?;
+        let count = row.loss_mask.iter().filter(|&&active| active).count();
+        if count == 0 { return Err(error("Evaluation block has no supervised tokens")); }
+        total += model.loss_masked(&row.input, &row.target, &row.loss_mask)? * count as f64;
+        supervised += count;
     }
-    Ok(total / sample_count as f64)
+    Ok(total / supervised as f64)
 }
 
 #[cfg(test)]

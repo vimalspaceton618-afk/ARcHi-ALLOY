@@ -194,6 +194,7 @@ fn run_packed_train(args: &[String]) -> Result<()> {
     if state.model.config != expected {
         return Err(error("Resume checkpoint does not match packed BPE vocabulary/context"));
     }
+    trainer::verify_source(&state, &corpus)?;
     let before = evaluate(&state.model, &corpus, 1)?;
     let losses = trainer::train_to_step(&mut state, &corpus, steps as u64)?;
     // Ensure an in-flight release quarantine cannot silently become a checkpoint.
@@ -227,12 +228,17 @@ fn run_packed_eval(args: &[String]) -> Result<()> {
     let state = checkpoint::load(Path::new(&needed(args, "--checkpoint")?))?;
     let (corpus, summary) = packed_args(args, &split)?;
     if state.release_manifest_sha256.as_deref() != Some(summary.release_manifest_sha256.as_str())
+        || state.tokenizer_sha256.as_deref() != Some(summary.tokenizer_sha256.as_str())
+        || state.export_manifest_sha256.as_deref() != Some(summary.export_manifest_sha256.as_str())
         || state.model.config != packed_reference_config(&summary) {
         return Err(error("Packed evaluation checkpoint/architecture/release mismatch"));
     }
     println!("{}", serde_json::json!({
         "split": split,
-        "loss": evaluate(&state.model, &corpus, 2)?,
+        "loss": evaluate(&state.model, &corpus, usize::MAX)?,
+        "evaluated_blocks": corpus.sequences.len(),
+        "supervised_tokens": corpus.sequences.iter()
+            .map(|row| row.loss_mask.iter().filter(|&&active| active).count()).sum::<usize>(),
         "steps": state.optimizer.step,
         "release_sha256": summary.release_manifest_sha256
     }));
@@ -240,7 +246,7 @@ fn run_packed_eval(args: &[String]) -> Result<()> {
 }
 
 fn usage() {
-    println!(r#"ARcHi ALLOY-RS v0.1 — correctness-first Rust training runtime
+    println!(r#"ARcHi ALLOY-RS v0.3-gate0 — correctness-first Rust training runtime
 Commands:
   alloy demo [--steps 3] [--out alloy-run] [--resume CHECKPOINT]
   alloy train --export PRIVATE_DIR --pin SHA64 --governance-reviewed --experimental-byte-adapter [--steps 3] [--out DIR] [--resume CHECKPOINT]

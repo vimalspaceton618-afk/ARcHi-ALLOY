@@ -19,6 +19,10 @@ pub struct Corpus {
     pub sequences: Vec<Sequence>,
     pub corpus_sha256: String,
     pub release_sha256: Option<String>,
+    #[serde(default)]
+    pub tokenizer_sha256: Option<String>,
+    #[serde(default)]
+    pub export_manifest_sha256: Option<String>,
     pub split: String,
 }
 pub fn sha256(bytes: &[u8]) -> String {
@@ -96,7 +100,8 @@ impl Corpus {
         }
         if sequences.is_empty() { return Err(error("Dataset has no complete training sequences")); }
         Ok(Self { sequences, corpus_sha256: sha256(text.as_bytes()),
-            release_sha256: release, split: split.to_string() })
+            release_sha256: release, tokenizer_sha256: None,
+            export_manifest_sha256: None, split: split.to_string() })
     }
 }
 #[cfg(test)]

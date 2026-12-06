@@ -13,6 +13,10 @@ pub struct AdamW {
     pub step: u64,
     pub first: Vec<f64>,
     pub second: Vec<f64>,
+    /// Per-parameter Adam steps: a parameter with grad=None must not advance,
+    /// decay or update stale first/second moments. Empty means legacy v1.
+    #[serde(default)]
+    pub individual_steps: Vec<u64>,
 }
 impl AdamW {
     pub fn new(parameter_count: usize, lr: f64) -> Result<Self> {
@@ -20,10 +24,13 @@ impl AdamW {
             return Err(error("Invalid AdamW parameter count / learning rate"));
         }
         Ok(Self { lr, beta1: 0.9, beta2: 0.999, eps: 1e-8, weight_decay: 0.01,
-            step: 0, first: vec![0.0; parameter_count], second: vec![0.0; parameter_count] })
+            step: 0, first: vec![0.0; parameter_count], second: vec![0.0; parameter_count],
+            individual_steps: vec![0; parameter_count] })
     }
     pub fn validate(&self, parameter_count: usize) -> Result<()> {
         if self.first.len() != parameter_count || self.second.len() != parameter_count
+            || (!self.individual_steps.is_empty() && self.individual_steps.len() != parameter_count)
+            || self.individual_steps.iter().any(|&n| n > self.step)
             || !self.lr.is_finite() || self.lr <= 0.0
             || !(0.0..1.0).contains(&self.beta1)
             || !(0.0..1.0).contains(&self.beta2)
@@ -35,22 +42,38 @@ impl AdamW {
         Ok(())
     }
     pub fn update(&mut self, model: &mut CpuModel, gradients: &[f64], max_norm: f64) -> Result<f64> {
+        self.update_with_activity(model, gradients, &vec![true; gradients.len()], max_norm)
+    }
+
+    pub fn update_with_activity(
+        &mut self, model: &mut CpuModel, gradients: &[f64],
+        active: &[bool], max_norm: f64,
+    ) -> Result<f64> {
         model.validate()?;
         self.validate(model.weights.len())?;
-        if gradients.len() != model.weights.len() || !max_norm.is_finite() || max_norm <= 0.0
+        if gradients.len() != model.weights.len() || active.len() != gradients.len()
+            || !max_norm.is_finite() || max_norm <= 0.0
             || !gradients.iter().all(|g| g.is_finite()) {
             return Err(error("Invalid gradients or clipping threshold"));
         }
-        let norm = gradients.iter().map(|g| g * g).sum::<f64>().sqrt();
+        let norm = gradients.iter().zip(active.iter())
+            .filter(|(_, &present)| present).map(|(&g, _)| g * g).sum::<f64>().sqrt();
         if !norm.is_finite() { return Err(error("Non-finite gradient norm")); }
         let scale = (max_norm / norm.max(1e-20)).min(1.0);
         let next_step = self.step.checked_add(1).ok_or_else(|| error("Optimizer step overflow"))?;
-        let b1_correction = 1.0 - self.beta1.powf(next_step as f64);
-        let b2_correction = 1.0 - self.beta2.powf(next_step as f64);
+        let mut individual_steps = if self.individual_steps.is_empty() {
+            vec![self.step; gradients.len()] // legacy dense v1 checkpoint migration
+        } else {
+            self.individual_steps.clone()
+        };
         let mut weights = model.weights.clone();
         let mut first = self.first.clone();
         let mut second = self.second.clone();
         for j in 0..weights.len() {
+            if !active[j] { continue; }
+            individual_steps[j] += 1;
+            let b1_correction = 1.0 - self.beta1.powf(individual_steps[j] as f64);
+            let b2_correction = 1.0 - self.beta2.powf(individual_steps[j] as f64);
             let grad = gradients[j] * scale;
             first[j] = self.beta1 * first[j] + (1.0 - self.beta1) * grad;
             second[j] = self.beta2 * second[j] + (1.0 - self.beta2) * grad * grad;
@@ -65,6 +88,7 @@ impl AdamW {
         model.weights = weights;
         self.first = first;
         self.second = second;
+        self.individual_steps = individual_steps;
         self.step = next_step;
         Ok(norm)
     }
