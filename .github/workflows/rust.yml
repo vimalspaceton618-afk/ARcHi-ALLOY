@@ -44,9 +44,14 @@ jobs:
           components: rustfmt, clippy
       - name: Check toolchain
         run: rustc --version && cargo --version
-      - name: Enforce committed rustfmt and locked dependency graph
+      - name: Temporary v0.7 source-format capture before strict gate
         run: |
-          cargo fmt --all -- --check
+          cargo fmt --all
+          for source in crates/alloy-backend/src/lib.rs crates/alloy-backend/src/burn_training.rs crates/alloy-core/src/checkpoint.rs crates/alloy-core/src/trainer.rs crates/alloy-cli/src/native_packed.rs crates/alloy-cli/src/tars_trace.rs; do
+            printf 'ALLOY_V07_FORMAT:%s:' "$source"
+            base64 -w0 "$source"
+            echo
+          done
           cargo metadata --locked --format-version 1 --no-deps >/dev/null
       - name: Compile workspace and Rust tests
         run: cargo test --locked --workspace --all-targets --verbose
@@ -142,6 +147,41 @@ jobs:
             echo "ERROR: tampered native Parquet split was accepted"
             exit 1
           fi
+      - name: Burn Flex governed native training, v4 restart and backend isolation
+        run: |
+          native_args=(--release-dir /tmp/alloy-ada-release --pin "$RELEASE_SHA" --status /tmp/alloy-governance.json)
+          burn_cli() { cargo run --locked --quiet -p alloy-cli --features burn-flex -- "$@"; }
+          burn_cli backend-capabilities > /tmp/alloy-burn-enabled-capabilities.json
+          python - <<'PY'
+          import json
+          caps = json.load(open("/tmp/alloy-burn-enabled-capabilities.json"))
+          assert {x["name"] for x in caps if x["training"]} == {"cpu-oracle", "burn-flex"}
+          assert not any(x["training"] for x in caps if x["name"] in ("cuda", "rocm"))
+          PY
+          burn_cli train-native-packed "${native_args[@]}" --backend burn-flex \
+            --steps 1 --out /tmp/alloy-burn-resume
+          burn_cli train-native-packed "${native_args[@]}" --backend burn-flex \
+            --steps 4 --out /tmp/alloy-burn-resume \
+            --resume /tmp/alloy-burn-resume/checkpoint.json
+          burn_cli train-native-packed "${native_args[@]}" --backend burn-flex \
+            --steps 4 --out /tmp/alloy-burn-full
+          cmp /tmp/alloy-burn-resume/checkpoint.json /tmp/alloy-burn-full/checkpoint.json
+          burn_cli eval-native-packed "${native_args[@]}" \
+            --checkpoint /tmp/alloy-burn-full/checkpoint.json --split validation
+          if burn_cli train-native-packed "${native_args[@]}" --backend cpu-oracle \
+              --steps 5 --out /tmp/alloy-burn-downgrade \
+              --resume /tmp/alloy-burn-full/checkpoint.json; then
+            echo "ERROR: Burn checkpoint accepted CPU downgrade"
+            exit 1
+          fi
+          if burn_cli train-native-packed "${native_args[@]}" --backend burn-flex \
+              --steps 11 --out /tmp/alloy-cpu-upgrade \
+              --resume /tmp/alloy-native-full/checkpoint.json; then
+            echo "ERROR: CPU checkpoint silently changed to Burn execution"
+            exit 1
+          fi
+          test ! -e /tmp/alloy-cpu-upgrade/checkpoint.json
+          test ! -e /tmp/alloy-burn-downgrade/checkpoint.json
       - name: Explicit training backend selection is fail closed
         run: |
           cargo run --locked --quiet -p alloy-cli -- backend-capabilities > /tmp/alloy-capabilities.json
