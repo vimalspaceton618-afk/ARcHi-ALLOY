@@ -28,12 +28,10 @@ impl TrainingState {
         if self.tokenizer_sha256.is_some() != self.export_manifest_sha256.is_some() {
             return Err(error("Tokenizer and packed-export identities must appear together"));
         }
-        for identity in [&self.tokenizer_sha256, &self.export_manifest_sha256] {
-            if let Some(sha) = identity {
+        for sha in [&self.tokenizer_sha256, &self.export_manifest_sha256].into_iter().flatten() {
                 if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
                     return Err(error("Invalid checkpoint lineage SHA-256"));
                 }
-            }
         }
         Ok(())
     }
