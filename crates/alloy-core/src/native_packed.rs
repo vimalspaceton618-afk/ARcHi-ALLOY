@@ -383,7 +383,7 @@ impl<G: Fn(&str) -> Result<()>> Stream<'_, G> {
             ));
         }
         let width = self.release.info.sequence_length;
-        let batch_rows = (MAX_BATCH_VALUES / (width + 1)).min(MAX_BATCH_ROWS).max(1);
+        let batch_rows = (MAX_BATCH_VALUES / (width + 1)).clamp(1, MAX_BATCH_ROWS);
         self.reader = Some(
             ParquetRecordBatchReaderBuilder::new_with_metadata(
                 shard.file.try_clone()?,
