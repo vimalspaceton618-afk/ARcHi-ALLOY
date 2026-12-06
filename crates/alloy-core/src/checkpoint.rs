@@ -1,9 +1,10 @@
-//! Checked, atomically written CPU checkpoints with optimizer + cursor state.
+//! Checked, atomically written single-host checkpoints with optimizer + cursor state.
 //! This is a single-process reference, NOT a distributed checkpoint format.
 use crate::{data::sha256, error, model::CpuModel, optim::AdamW, Result};
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, path::Path};
 
+pub const BURN_DP: &str = "burn-dp-f32-host-sum-v1";
 pub const BURN_HOST: &str = "burn-flex-cpu-f32";
 pub const BURN_TENSOR: &str = "burn-flex-cpu-f32-tensor-adamw";
 
@@ -21,17 +22,19 @@ pub struct TrainingState {
     pub export_manifest_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_cursor: Option<crate::native_packed::Cursor>,
-    /// Explicit identity for opt-in Burn Flex f32 gradient training. Omitted
+    /// Explicit identity for opt-in Burn FP32 training. Omitted
     /// in legacy v1-v3 CPU checkpoints for backward compatibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub training_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_parallel: Option<crate::mesh::DataParallel>,
 }
 impl TrainingState {
     pub fn validate(&self) -> Result<()> {
         self.model.validate()?;
         self.optimizer.validate(self.model.weights.len())?;
         if let Some(backend) = self.training_backend.as_deref() {
-            if !matches!(backend, BURN_HOST | BURN_TENSOR)
+            if !matches!(backend, BURN_HOST | BURN_TENSOR | BURN_DP)
                 || self.optimizer.individual_steps.len() != self.model.weights.len()
                 || self.native_cursor.is_none()
                 || self.release_manifest_sha256.is_none()
@@ -41,21 +44,32 @@ impl TrainingState {
                 ));
             }
         }
-        if self.training_backend.as_deref() == Some(BURN_TENSOR)
-            && (!self
-                .model
-                .weights
-                .iter()
-                .chain(&self.optimizer.first)
-                .chain(&self.optimizer.second)
-                .all(|&x| f64::from(x as f32) == x)
-                || self.optimizer.second.iter().any(|&x| x < 0.0))
+        if matches!(
+            self.training_backend.as_deref(),
+            Some(BURN_TENSOR | BURN_DP)
+        ) && (!self
+            .model
+            .weights
+            .iter()
+            .chain(&self.optimizer.first)
+            .chain(&self.optimizer.second)
+            .all(|&x| f64::from(x as f32) == x)
+            || self.optimizer.second.iter().any(|&x| x < 0.0))
         {
             return Err(error(
                 "Tensor checkpoint requires exact FP32 weights and valid FP32 moments",
             ));
         }
-        if self.processed_sequences != self.optimizer.step {
+        if self.data_parallel.is_some() != (self.training_backend.as_deref() == Some(BURN_DP)) {
+            return Err(error("Checkpoint backend and rank placement disagree"));
+        }
+        let width = if let Some(plan) = &self.data_parallel {
+            plan.validate_bound()?;
+            plan.devices.len() as u64
+        } else {
+            1
+        };
+        if self.optimizer.step.checked_mul(width) != Some(self.processed_sequences) {
             return Err(error("Training cursor and optimizer step disagree"));
         }
         if self.training_source_sha256.len() != 64 {
@@ -96,6 +110,7 @@ struct Envelope {
 }
 fn format_for(state: &TrainingState) -> &'static str {
     match state.training_backend.as_deref() {
+        Some(BURN_DP) => "alloy-dp-checkpoint-v6",
         Some(BURN_TENSOR) => "alloy-cpu-checkpoint-v5",
         Some(BURN_HOST) => "alloy-cpu-checkpoint-v4",
         _ if state.native_cursor.is_some() => "alloy-cpu-checkpoint-v3",
@@ -192,6 +207,7 @@ mod tests {
             tokenizer_sha256: None,
             export_manifest_sha256: None,
             native_cursor: None,
+            data_parallel: None,
             training_backend: None,
         })
         .unwrap();
@@ -247,6 +263,7 @@ mod tests {
             tokenizer_sha256: Some("b".repeat(64)),
             export_manifest_sha256: Some("c".repeat(64)),
             native_cursor: None,
+            data_parallel: None,
             training_backend: None,
         };
         let path = std::env::temp_dir().join(format!(
@@ -289,6 +306,7 @@ mod tests {
             tokenizer_sha256: None,
             export_manifest_sha256: None,
             native_cursor: None,
+            data_parallel: None,
             training_backend: None,
         };
         let path = std::env::temp_dir().join(format!(

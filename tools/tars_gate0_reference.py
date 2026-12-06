@@ -27,7 +27,7 @@ def parameter_layout(config):
     yield "final_norm.weight", None, False
 
 
-def trace(module, torch, *, name, experts, top_k, layers, samples, tie=False):
+def trace(module, torch, *, name, experts, top_k, layers, samples, tie=False, batched=False):
     torch.manual_seed(6731)
     config = module.NeuralConfig(
         vocab_size=16, max_seq_len=3, d_model=8, n_layers=layers, n_heads=2,
@@ -78,10 +78,11 @@ def trace(module, torch, *, name, experts, top_k, layers, samples, tie=False):
         # ADA targets are already shifted and use ADA token roles. The
         # source labels API shifts targets and assumes ByteTokenizer IDs.
         routes.clear()
-        forward = net(torch.tensor([tokens], dtype=torch.long))
+        forward = net(torch.tensor(tokens if batched else [tokens], dtype=torch.long))
         active = torch.tensor(mask, dtype=torch.bool)
         language = torch.nn.functional.cross_entropy(
-            forward["logits"][0][active], torch.tensor(targets)[active])
+            (forward["logits"] if batched else forward["logits"][0])[active],
+            torch.tensor(targets)[active])
         auxiliary = forward["router_loss"]
         total = language + config.router_aux_weight * auxiliary
         total.backward()
@@ -153,7 +154,15 @@ def main():
         trace(module, torch, name="all_experts_two_layers", experts=3, top_k=3,
               layers=2, samples=[full, suffix, mixed]),
     ]
+    # A single Python graph sees all ranks together. This independently checks
+    # both global denominators and sparse activity across unequal target masks.
+    empty = ([2, 3, 4], [3, 4, 5], [False, False, False])
+    batches = [tuple(zip(a, b)) for a, b in
+               [(mixed, prefix), (empty, suffix), (prefix, mixed), (suffix, empty)]]
+    parallel = trace(module, torch, name="two_rank_global", experts=4, top_k=2,
+                     layers=2, samples=batches, batched=True)
     fixture = {
+        "parallel": parallel,
         "reference": "Python TARS tars.neural.TarsSparseTransformer",
         "torch_version": torch.__version__,
         "cases": cases,

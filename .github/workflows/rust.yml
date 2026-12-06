@@ -150,7 +150,7 @@ jobs:
           python - <<'PY'
           import json
           caps = json.load(open("/tmp/alloy-burn-enabled-capabilities.json"))
-          assert {x["name"] for x in caps if x["training"]} == {"cpu-oracle", "burn-flex", "burn-flex-tensor"}
+          assert {x["name"] for x in caps if x["training"]} == {"cpu-oracle", "burn-flex", "burn-flex-tensor", "dp-flex"}
           assert not any(x["training"] for x in caps if x["name"] in ("cuda", "rocm"))
           PY
           burn_cli train-native-packed "${native_args[@]}" --backend burn-flex \
@@ -216,6 +216,33 @@ jobs:
             exit 1
           fi
           test ! -e /tmp/alloy-wrong/checkpoint.json
+      - name: Two-rank governed CPU reference, v6 restart and placement isolation
+        run: |
+          cargo build --locked -p alloy-cli --features burn-flex
+          python tools/check_dp_restart.py --alloy target/debug/alloy --backend dp-flex --devices 0,1 \
+            --release-dir /tmp/alloy-ada-release --pin "$RELEASE_SHA" --status /tmp/alloy-governance.json
+          # Interrupt publication after one update, then cross the 24-row epoch boundary.
+          export RECOVERY=/tmp/alloy-dp-recovery/checkpoint.json
+          args=(--release-dir /tmp/alloy-ada-release --pin "$RELEASE_SHA" --status /tmp/alloy-governance.json)
+          dp() { target/debug/alloy train-native-packed "${args[@]}" --backend dp-flex --devices 0,1 "$@"; }
+          if dp --steps 13 --checkpoint-every 1 --out "$(dirname "$RECOVERY")" --python /tmp/alloy-interrupt; then
+            exit 1
+          fi
+          dp --steps 13 --resume "$RECOVERY" --out "$(dirname "$RECOVERY")"
+          dp --steps 13 --out /tmp/alloy-dp-full
+          cmp "$RECOVERY" /tmp/alloy-dp-full/checkpoint.json
+          python - <<'PY'
+          import json, os
+          with open(os.environ["RECOVERY"]) as f:
+              state = json.loads(json.load(f)["payload_json"])
+          assert state["processed_sequences"] == 26 and state["native_cursor"]["epoch"] == 1
+          PY
+          for backend in dp-cuda dp-rocm; do
+            if target/debug/alloy dp-preflight --backend "$backend" --devices 0,1; then
+              echo "CPU build silently accepted a GPU backend"
+              exit 1
+            fi
+          done
       - name: Explicit training backend selection is fail closed
         run: |
           cargo run --locked --quiet -p alloy-cli -- backend-capabilities > /tmp/alloy-capabilities.json
@@ -265,6 +292,12 @@ jobs:
               --resume /tmp/alloy-tensor-full/checkpoint.json; then
             exit 1
           fi
+          if cargo run --locked --quiet -p alloy-cli --features burn-flex -- train-native-packed \
+              --release-dir /tmp/alloy-ada-release --pin "$RELEASE_SHA" --status /tmp/alloy-governance.json \
+              --backend dp-flex --devices 0,1 --steps 14 --out /tmp/alloy-quarantined \
+              --resume /tmp/alloy-dp-full/checkpoint.json; then
+            exit 1
+          fi
           test ! -e /tmp/alloy-quarantined/checkpoint.json
       - name: Fail-closed impossible cluster layout
         run: |
@@ -310,6 +343,10 @@ jobs:
             --output /tmp/alloy-tars-reference.json
       - name: Compare CPU objectives, gradients, optimizer state, and disk restart
         run: cargo run --locked --quiet -p alloy-cli --bin alloy -- tars-parity --fixture /tmp/alloy-tars-reference.json
+      - name: Compare two concurrent Flex ranks with batched Python TARS
+        run: |
+          cargo run --locked --quiet -p alloy-cli --features burn-flex -- dp-parity \
+            --backend dp-flex --devices 0,1 --fixture /tmp/alloy-tars-reference.json
       - name: Compare Burn Flex full tiny TARS graph against pinned Python trace
         run: |
           cargo run --locked --quiet -p alloy-cli --features burn-flex --             burn-tars-parity --fixture /tmp/alloy-tars-reference.json             > /tmp/alloy-burn-tars-python.json
@@ -391,3 +428,38 @@ jobs:
           assert p["tensor_training_ready"] is True
           assert p["tars_training_ready"] is False
           PY
+
+  gpu-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Initialize Git with SHA-256 object format
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.head_ref || github.ref_name }}
+          clean: false
+      - name: Verify source commit
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+      - name: Compile CUDA and ROCm paths and reject missing hardware
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CUDA_VISIBLE_DEVICES: ""
+          HIP_VISIBLE_DEVICES: ""
+          ROCR_VISIBLE_DEVICES: ""
+        run: |
+          cargo build --locked -p alloy-cli --features multi-cuda,multi-rocm
+          target/debug/alloy backend-capabilities
+          for backend in dp-cuda dp-rocm; do
+            if target/debug/alloy dp-preflight --backend "$backend" --devices 0,1; then
+              echo "Unexpected success without visible devices"
+              exit 1
+            fi
+          done

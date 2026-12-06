@@ -11,6 +11,8 @@ path = "src/main.rs"
 
 [features]
 default = []
+multi-cuda = ["burn-flex", "alloy-backend/multi-cuda"]
+multi-rocm = ["burn-flex", "alloy-backend/multi-rocm"]
 burn-flex = ["alloy-backend/burn-flex"]
 
 [dependencies]

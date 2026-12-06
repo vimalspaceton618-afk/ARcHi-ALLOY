@@ -24,6 +24,16 @@ pub(crate) fn update(
     gradients: &[f64],
     present: &[bool],
 ) -> Result<f64> {
+    update_on(model, opt, gradients, present, Device::flex())
+}
+
+pub(crate) fn update_on(
+    model: &mut CpuModel,
+    opt: &mut AdamW,
+    gradients: &[f64],
+    present: &[bool],
+    device: Device,
+) -> Result<f64> {
     let mut reference = model.clone();
     let mut expected = opt.clone();
     let expected_norm = expected.update_with_activity(&mut reference, gradients, present, 1.0)?;
@@ -37,7 +47,6 @@ pub(crate) fn update(
             "Tensor AdamW requires activity and complete per-weight clocks",
         ));
     }
-    let device = Device::flex();
     let tensor =
         |values: Vec<f32>| Tensor::<1>::from_data(TensorData::new(values, [ids.len()]), &device);
     let gather = |xs: &[f64]| tensor(ids.iter().map(|&i| xs[i] as f32).collect());

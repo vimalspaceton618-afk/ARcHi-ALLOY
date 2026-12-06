@@ -1,5 +1,6 @@
 use super::{needed, number, option, out_dir, packed_reference_config, verify_ada_governance};
-use alloy_backend::{select_training_backend, TrainBackend};
+use alloy_backend::{select_training_backend, SelectedBackend, TrainBackend};
+use alloy_core::mesh::{DataParallel, Fabric};
 use alloy_core::{
     checkpoint::{self, TrainingState},
     error,
@@ -55,6 +56,102 @@ pub fn inspect(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn placement(args: &[String]) -> Result<DataParallel> {
+    for flag in ["--backend", "--devices"] {
+        if args.iter().filter(|a| a.as_str() == flag).count() != 1 {
+            return Err(error(format!("Expected exactly one {flag}")));
+        }
+    }
+    let fabric = match needed(args, "--backend")?.as_str() {
+        "dp-cuda" => Fabric::Cuda,
+        "dp-rocm" => Fabric::Rocm,
+        "dp-flex" => Fabric::Flex,
+        _ => {
+            return Err(error(
+                "Expected dp-cuda, dp-rocm or explicit CPU test backend dp-flex",
+            ))
+        }
+    };
+    let devices = needed(args, "--devices")?
+        .split(',')
+        .map(|id| {
+            id.parse::<usize>()
+                .map_err(|_| error("Expected comma-separated device ordinals"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let plan = DataParallel {
+        fabric,
+        devices,
+        hardware: Vec::new(),
+    };
+    plan.validate()?;
+    #[cfg(feature = "burn-flex")]
+    {
+        alloy_backend::parallel::preflight(&plan)
+    }
+    #[cfg(not(feature = "burn-flex"))]
+    Err(error(
+        "Build with multi-cuda, multi-rocm or burn-flex for data parallelism",
+    ))
+}
+
+pub fn preflight(args: &[String]) -> Result<()> {
+    if args.len() != 4 {
+        return Err(error("Specify exactly --backend and --devices"));
+    }
+    let plan = placement(args)?;
+    println!(
+        "{}",
+        serde_json::json!({"placement":plan,"world_size":plan.devices.len(),"device_arithmetic_passed":true,"gpu":plan.fabric!=Fabric::Flex,"reduction":"host-rank-order","training_validated":false})
+    );
+    Ok(())
+}
+
+enum Execution {
+    Local(SelectedBackend),
+    Parallel(DataParallel),
+}
+
+impl Execution {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Local(b) => b.name(),
+            Self::Parallel(_) => checkpoint::BURN_DP,
+        }
+    }
+    fn plan(&self) -> Option<&DataParallel> {
+        match self {
+            Self::Local(_) => None,
+            Self::Parallel(p) => Some(p),
+        }
+    }
+    fn initialize(&self, model: &mut CpuModel) {
+        match self {
+            Self::Local(b) => b.initialize_weights(model),
+            Self::Parallel(_) => {
+                for w in &mut model.weights {
+                    *w = f64::from(*w as f32);
+                }
+            }
+        }
+    }
+    fn step(
+        &self,
+        state: &mut TrainingState,
+        rows: &[alloy_core::data::Sequence],
+    ) -> Result<serde_json::Value> {
+        match self {
+            Self::Local(b) => Ok(serde_json::to_value(b.train_step(state, &rows[0])?)?),
+            #[cfg(feature = "burn-flex")]
+            Self::Parallel(plan) => Ok(serde_json::to_value(alloy_backend::parallel::train_step(
+                plan, state, rows,
+            )?)?),
+            #[cfg(not(feature = "burn-flex"))]
+            Self::Parallel(_) => Err(error("Data parallelism disabled")),
+        }
+    }
+}
+
 pub fn train(args: &[String]) -> Result<()> {
     // Reject misspelled backend/resume flags before defaults can start a different run.
     let mut seen = std::collections::BTreeSet::new();
@@ -68,6 +165,7 @@ pub fn train(args: &[String]) -> Result<()> {
                 | "--python"
                 | "--steps"
                 | "--out"
+                | "--devices"
                 | "--backend"
                 | "--checkpoint-every"
                 | "--resume"
@@ -80,21 +178,29 @@ pub fn train(args: &[String]) -> Result<()> {
             )));
         }
     }
+    let name = option(args, "--backend").unwrap_or_else(|| "cpu-oracle".into());
+    let backend = if name.starts_with("dp-") {
+        Execution::Parallel(placement(args)?)
+    } else {
+        if option(args, "--devices").is_some() {
+            return Err(error("--devices requires an explicit dp-* backend"));
+        }
+        Execution::Local(select_training_backend(&name)?)
+    };
+    let width = backend.plan().map_or(1, |p| p.devices.len());
     let release = open(args)?;
     let info = release.info();
     let target = number(args, "--steps", 1)? as u64;
     if !(1..=1000).contains(&target) {
-        return Err(error("Native packed CPU oracle requires 1..=1000 steps"));
+        return Err(error("Native packed reference requires 1..=1000 steps"));
     }
-    let backend =
-        select_training_backend(option(args, "--backend").as_deref().unwrap_or("cpu-oracle"))?;
     let cadence = number(args, "--checkpoint-every", 0)? as u64;
     let path = out_dir(args).join("checkpoint.json");
     let mut state = if let Some(path) = option(args, "--resume") {
         checkpoint::load(Path::new(&path))?
     } else {
         let mut model = CpuModel::new(config(info), 2026)?;
-        backend.initialize_weights(&mut model);
+        backend.initialize(&mut model);
         TrainingState {
             optimizer: AdamW::new(model.weights.len(), 0.005)?,
             model,
@@ -104,12 +210,15 @@ pub fn train(args: &[String]) -> Result<()> {
             tokenizer_sha256: Some(info.tokenizer_sha256.clone()),
             export_manifest_sha256: None,
             native_cursor: Some(Cursor::default()),
+            data_parallel: backend.plan().cloned(),
             training_backend: (backend.name() != "cpu-oracle").then(|| backend.name().to_owned()),
         }
     };
-    if state.training_backend.as_deref().unwrap_or("cpu-oracle") != backend.name() {
+    if state.training_backend.as_deref().unwrap_or("cpu-oracle") != backend.name()
+        || state.data_parallel.as_ref() != backend.plan()
+    {
         return Err(error(
-            "Requested backend differs from immutable checkpoint backend",
+            "Requested backend or rank placement differs from checkpoint",
         ));
     }
     let cursor = validate_checkpoint(&state, info)?;
@@ -118,11 +227,16 @@ pub fn train(args: &[String]) -> Result<()> {
         return Err(error("Requested step precedes checkpoint step"));
     }
     let first_step = state.optimizer.step;
+    let mut last_step = None;
     while state.optimizer.step < target {
-        let row = stream
-            .next_sequence()?
-            .ok_or_else(|| error("ADA training split is empty"))?;
-        backend.train_step(&mut state, &row)?;
+        let rows = (0..width)
+            .map(|_| {
+                stream
+                    .next_sequence()?
+                    .ok_or_else(|| error("ADA training split is empty"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        last_step = Some(backend.step(&mut state, &rows)?);
         state.native_cursor = Some(stream.cursor());
         if cadence != 0 && state.optimizer.step < target && state.optimizer.step % cadence == 0 {
             release.check_active()?;
@@ -135,12 +249,14 @@ pub fn train(args: &[String]) -> Result<()> {
         "{}",
         serde_json::json!({
             "backend": backend.name(), "checkpoint": path, "release": info,
-            "precision": if backend.name() == checkpoint::BURN_TENSOR { "f32 Burn graph + f32 tensor AdamW" } else if backend.name() == checkpoint::BURN_HOST {
+            "precision": if backend.plan().is_some() { "f32 replicas and rank-zero AdamW, f64 host sum" } else if backend.name() == checkpoint::BURN_TENSOR { "f32 Burn graph + f32 tensor AdamW" } else if backend.name() == checkpoint::BURN_HOST {
                 "f32 Burn graph + f64 AdamW host state"
             } else {
                 "f64 CPU scalar oracle"
             },
-            "gpu_trained": false,
+            "gpu_trained": state.optimizer.step>first_step && backend.plan().is_some_and(|p|p.fabric!=Fabric::Flex),
+            "data_parallel":backend.plan(),"world_size":width,"last_step":last_step,
+            "processed_sequences":state.processed_sequences,
             "steps": state.optimizer.step, "steps_executed": state.optimizer.step - first_step,
             "cursor": state.native_cursor,
         })
@@ -183,10 +299,25 @@ pub fn evaluate(args: &[String]) -> Result<()> {
             "evaluated_blocks": blocks, "supervised_tokens": supervised,
             "steps": state.optimizer.step,
             "training_backend": state.training_backend.as_deref().unwrap_or("cpu-oracle"),
-            "evaluation_backend": "cpu-oracle-f64",
+            "evaluation_backend": "cpu-oracle-f64","data_parallel":state.data_parallel,
         })
     );
     Ok(())
+}
+
+#[cfg(feature = "burn-flex")]
+pub fn parity(args: &[String]) -> Result<()> {
+    let plan = placement(args)?;
+    if args.len() != 6 {
+        return Err(error("Specify exactly --backend, --devices and --fixture"));
+    }
+    let fixture = serde_json::from_slice(&std::fs::read(needed(args, "--fixture")?)?)?;
+    println!("{}", alloy_backend::parallel::parity(&plan, fixture)?);
+    Ok(())
+}
+#[cfg(not(feature = "burn-flex"))]
+pub fn parity(_: &[String]) -> Result<()> {
+    Err(error("Build a data-parallel backend first"))
 }
 
 #[cfg(test)]
