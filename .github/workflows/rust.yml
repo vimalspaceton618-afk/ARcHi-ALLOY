@@ -43,6 +43,8 @@ jobs:
         run: cargo fmt --all
       - name: Compile workspace and Rust tests
         run: cargo test --workspace --all-targets --verbose
+      - name: Emit resolver lock for exact dependency pinning
+        run: echo "ALLOY_LOCK_BASE64=$(base64 -w0 Cargo.lock)"
       - name: Lint Rust
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: End-to-end tiny MoE CPU training

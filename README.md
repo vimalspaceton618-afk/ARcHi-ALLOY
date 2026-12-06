@@ -2,9 +2,44 @@
 
 **Adaptive Learning, Orchestration & Yield Engine.** A Rust-first, correctness-led training runtime for [ARcHi's ADA and TARS research](https://github.com/vimalspaceton618-afk/ADA).
 
-> **Current status: v0.2 experimental CPU research implementation, not a 131B GPU training stack.**
+> **Current status: v0.3.0-alpha.1 Gate-0 CPU correctness research implementation, not a 131B GPU training stack.**
 >
-> This repository contains a real, self-contained *tiny* causal language model: multi-head causal self-attention, learned position/token embeddings, RMSNorm, top-k SwiGLU experts, weighted routing, tied output embeddings, reverse-mode autodiff, next-token cross-entropy, gradient clipping, AdamW, training/evaluation, dataset checksums, topology validation and checkpoint/restart. It is deliberately tiny and FP64 on CPU to provide an independent correctness reference for a future accelerated implementation. It has NOT been proven source-equivalent to Python TARS.
+> This repository contains a real, self-contained *tiny* causal language model: multi-head causal self-attention, learned position/token embeddings, RMSNorm, top-k SwiGLU experts, weighted routing, tied output embeddings, reverse-mode autodiff, next-token cross-entropy, gradient clipping, AdamW, training/evaluation, dataset checksums, topology validation and checkpoint/restart. It is deliberately tiny and FP64 on CPU to provide an independent correctness reference for a future accelerated implementation. A pinned small Python TARS configuration now has a forward/backward numerical comparison; full-source and GPU parity are not proven.
+
+## Gate 0 correctness progress (v0.3.0-alpha.1)
+
+The Gate-0 implementation is driven by the read-only architecture audit in
+PLAN.md. It improves correctness before new GPU kernels.
+
+- **Router objective:** full-expert router softmax and weighted selected-expert
+  combine, including TARS's differentiable n-expert load-balancing auxiliary
+  loss across **all** input positions. The supplied ADA loss mask affects LM
+  supervision, not router auxiliary-loss inputs.
+- **Sparse optimizer semantics:** experts absent from the routing graph have
+  no gradient and receive **no** AdamW step, weight decay or stale momentum
+  update. Per-parameter step counters support activation after idle steps.
+- **Evaluation:** forward-only masked language loss, summed across supervised
+  tokens rather than averaged equally by block. Packed evaluation covers the
+  complete small held-out split.
+- **Recovery:** disk save/load parity tests; new packed checkpoints include
+  source release SHA, BPE tokenizer SHA and export-manifest SHA. The legacy v1
+  CPU checkpoint reader remains available, but an unpinned v1 packed checkpoint
+  cannot silently resume as a v2 packed release.
+- **Independent source reference:** tools/tars_gate0_reference.py loads actual
+  Python TARS source at pinned commit
+  b9f5f2fdc04f9cf096c5361b758c6ab2a636f54f, maps named parameters to
+  Rust, and exports loss, auxiliary loss, gradients and a clipped AdamW
+  single-step reference. The command below refuses mismatches:
+
+```bash
+cargo run -p alloy-cli -- tars-parity --fixture /tmp/alloy-tars-reference.json
+```
+
+This comparison is a **tiny frozen configuration**, not complete model-family
+equivalence. TARS source initialization, all supported architectures and
+precision/device behavior need additional reference matrices and tests.
+The runtime still has no Burn/CubeCL backend, native scalable Parquet reader,
+real GPU training, collectives, or 131B instantiation.
 
 ## Quick start
 

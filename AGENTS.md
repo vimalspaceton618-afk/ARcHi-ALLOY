@@ -41,3 +41,11 @@ implemented, benchmarked and independently validated.
 
 131,687,321,600 is the projected TARS source parameter formula, not a
 verified ALLOY distributed model count or trained checkpoint.
+
+## Gate-0 parity reference
+
+Run the `tars-reference-parity` GitHub Actions job, which downloads the exact pinned
+Python TARS `neural.py` source and compares loss, gradients and the AdamW step
+with the Rust CPU model. One small configuration passing is not a proof of
+universal source equivalence. Keep all future Cuda/ROCm kernels behind the same
+parity checks, and preserve the original BPE IDs and masks.
