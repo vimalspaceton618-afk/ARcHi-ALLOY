@@ -405,7 +405,7 @@ fn run_tars_parity(args: &[String]) -> Result<()> {
 
 fn usage() {
     println!(
-        r#"ARcHi ALLOY-RS v0.3-gate0 — correctness-first Rust training runtime
+        r#"ARcHi ALLOY-RS v0.3-gate0 â correctness-first Rust training runtime
 Commands:
   alloy demo [--steps 3] [--out alloy-run] [--resume CHECKPOINT]
   alloy train --export PRIVATE_DIR --pin SHA64 --governance-reviewed --experimental-byte-adapter [--steps 3] [--out DIR] [--resume CHECKPOINT]
@@ -461,14 +461,17 @@ fn run() -> Result<()> {
         }
         "plan" => run_plan(&args),
         "backend-capabilities" => {
-            println!("{}", serde_json::to_string_pretty(&alloy_backend::capabilities())?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&alloy_backend::capabilities())?
+            );
             Ok(())
         }
         "burn-flex-probe" => {
             let result = alloy_backend::burn_flex_probe()?;
             println!("{}", serde_json::to_string_pretty(&result)?);
             Ok(())
-        },
+        }
         "tars-parity" => run_tars_parity(&args),
         "packed-inspect" => run_packed_inspect(&args),
         "train-packed" => run_packed_train(&args),

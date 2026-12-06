@@ -26,23 +26,35 @@ pub struct BackendCapability {
 pub fn capabilities() -> Vec<BackendCapability> {
     vec![
         BackendCapability {
-            name: "cpu-oracle", device: "cpu", training: true,
-            probe: false, precision: "f64",
+            name: "cpu-oracle",
+            device: "cpu",
+            training: true,
+            probe: false,
+            precision: "f64",
             evidence: "TARS source loss/gradient/AdamW parity for frozen tiny CPU cases",
         },
         BackendCapability {
-            name: "burn-flex", device: "cpu", training: false,
-            probe: cfg!(feature = "burn-flex"), precision: "f32",
+            name: "burn-flex",
+            device: "cpu",
+            training: false,
+            probe: cfg!(feature = "burn-flex"),
+            precision: "f32",
             evidence: "Opt-in tensor/autograd numerical probe only",
         },
         BackendCapability {
-            name: "cuda", device: "nvidia-gpu", training: false,
-            probe: false, precision: "unverified",
+            name: "cuda",
+            device: "nvidia-gpu",
+            training: false,
+            probe: false,
+            precision: "unverified",
             evidence: "No CUDA training, kernels or GPU validation",
         },
         BackendCapability {
-            name: "rocm", device: "amd-gpu", training: false,
-            probe: false, precision: "unverified",
+            name: "rocm",
+            device: "amd-gpu",
+            training: false,
+            probe: false,
+            precision: "unverified",
             evidence: "No ROCm training, kernels or GPU validation",
         },
     ]
@@ -75,15 +87,20 @@ impl TrainBackend for CpuOracle {
 
     fn train_step(&self, state: &mut TrainingState, batch: &Sequence) -> Result<StepReport> {
         state.validate()?;
-        let next = state.processed_sequences.checked_add(1)
+        let next = state
+            .processed_sequences
+            .checked_add(1)
             .ok_or_else(|| error("Training cursor overflow"))?;
         let (objective, gradients, present) = state.model.loss_and_grad_masked_with_activity(
-            &batch.input, &batch.target, &batch.loss_mask,
+            &batch.input,
+            &batch.target,
+            &batch.loss_mask,
         )?;
         let active_parameters = present.iter().filter(|&&value| value).count();
-        let gradient_norm = state.optimizer.update_with_activity(
-            &mut state.model, &gradients, &present, 1.0,
-        )?;
+        let gradient_norm =
+            state
+                .optimizer
+                .update_with_activity(&mut state.model, &gradients, &present, 1.0)?;
         state.processed_sequences = next;
         state.validate()?;
         Ok(StepReport {
@@ -110,7 +127,9 @@ pub fn select_training_backend(name: &str) -> Result<CpuOracle> {
         "rocm" => Err(error(
             "ROCm training backend is unavailable; no GPU kernels or parity verified",
         )),
-        _ => Err(error("Unknown ALLOY training backend (explicit selection required)")),
+        _ => Err(error(
+            "Unknown ALLOY training backend (explicit selection required)",
+        )),
     }
 }
 
@@ -131,23 +150,35 @@ pub fn burn_flex_probe() -> Result<BurnProbeResult> {
 
 #[cfg(not(feature = "burn-flex"))]
 pub fn burn_flex_probe() -> Result<BurnProbeResult> {
-    Err(error("Burn Flex probe disabled; build with --features burn-flex"))
+    Err(error(
+        "Burn Flex probe disabled; build with --features burn-flex",
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_core::{model::{CpuModel, ModelConfig}, optim::AdamW};
+    use alloy_core::{
+        model::{CpuModel, ModelConfig},
+        optim::AdamW,
+    };
 
     fn state() -> TrainingState {
         let config = ModelConfig {
-            vocab_size: 16, context: 3, width: 8, heads: 2,
-            ff_width: 8, layers: 1, experts: 3, top_k: 1,
+            vocab_size: 16,
+            context: 3,
+            width: 8,
+            heads: 2,
+            ff_width: 8,
+            layers: 1,
+            experts: 3,
+            top_k: 1,
         };
         let model = CpuModel::new(config, 41).unwrap();
         TrainingState {
             optimizer: AdamW::new(model.weights.len(), 0.005).unwrap(),
-            model, processed_sequences: 0,
+            model,
+            processed_sequences: 0,
             training_source_sha256: "0".repeat(64),
             release_manifest_sha256: None,
             tokenizer_sha256: None,
@@ -177,24 +208,31 @@ mod tests {
         };
         let mut via_backend = initial.clone();
         let mut direct = initial;
-        let (loss, gradients, present) = direct.model
-            .loss_and_grad_masked_with_activity(
-                &batch.input, &batch.target, &batch.loss_mask,
-            ).unwrap();
-        let direct_norm = direct.optimizer.update_with_activity(
-            &mut direct.model, &gradients, &present, 1.0,
-        ).unwrap();
+        let (loss, gradients, present) = direct
+            .model
+            .loss_and_grad_masked_with_activity(&batch.input, &batch.target, &batch.loss_mask)
+            .unwrap();
+        let direct_norm = direct
+            .optimizer
+            .update_with_activity(&mut direct.model, &gradients, &present, 1.0)
+            .unwrap();
         direct.processed_sequences += 1;
 
         let step = CpuOracle.train_step(&mut via_backend, &batch).unwrap();
         assert_eq!(step.objective, loss);
         assert_eq!(step.gradient_norm, direct_norm);
         assert_eq!(step.optimizer_step, 1);
-        assert_eq!(step.active_parameters, present.iter().filter(|&&b| b).count());
+        assert_eq!(
+            step.active_parameters,
+            present.iter().filter(|&&b| b).count()
+        );
         assert_eq!(via_backend.model.weights, direct.model.weights);
         assert_eq!(via_backend.optimizer.first, direct.optimizer.first);
         assert_eq!(via_backend.optimizer.second, direct.optimizer.second);
-        assert_eq!(via_backend.optimizer.individual_steps, direct.optimizer.individual_steps);
+        assert_eq!(
+            via_backend.optimizer.individual_steps,
+            direct.optimizer.individual_steps
+        );
         assert_eq!(via_backend.processed_sequences, 1);
     }
 

@@ -77,7 +77,8 @@ pub fn train(args: &[String]) -> Result<()> {
             native_cursor: Some(Cursor::default()),
         }
     };
-    let backend = select_training_backend(option(args, "--backend").as_deref().unwrap_or("cpu-oracle"))?;
+    let backend =
+        select_training_backend(option(args, "--backend").as_deref().unwrap_or("cpu-oracle"))?;
     let cursor = validate_checkpoint(&state, info)?;
     let mut stream = release.stream("train", cursor, true)?;
     if target < state.optimizer.step {

@@ -10,10 +10,16 @@ pub fn check() -> Result<BurnProbeResult> {
     let x = Tensor::<1>::from_floats([2.0_f32, 3.0_f32], &device).require_grad();
     let loss = (x.clone() * x.clone()).sum();
     let grads = loss.backward();
-    let dx = x.grad(&grads).ok_or_else(|| error("Burn Flex did not return gradients"))?;
-    let actual = dx.to_data().to_vec::<f32>()
+    let dx = x
+        .grad(&grads)
+        .ok_or_else(|| error("Burn Flex did not return gradients"))?;
+    let actual = dx
+        .to_data()
+        .to_vec::<f32>()
         .map_err(|e| error(format!("Burn Flex gradient extraction failed: {e}")))?;
-    if actual.len() != 2 { return Err(error("Burn Flex output shape changed")); }
+    if actual.len() != 2 {
+        return Err(error("Burn Flex output shape changed"));
+    }
 
     // Compare the same reverse-mode objective in the independent ALLOY tape.
     let mut tape = Tape::new();
@@ -24,14 +30,20 @@ pub fn check() -> Result<BurnProbeResult> {
     let result = tape.add(aa, bb);
     tape.backward(result);
     let expected = [tape.grad(a), tape.grad(b)];
-    let error = actual.iter().zip(expected)
+    let error = actual
+        .iter()
+        .zip(expected)
         .map(|(&value, reference)| (f64::from(value) - reference).abs())
         .fold(0.0_f64, f64::max);
     if !error.is_finite() || error > 1e-5 {
-        return Err(crate::error(format!("Burn Flex autodiff gradient mismatch: {error}")));
+        return Err(crate::error(format!(
+            "Burn Flex autodiff gradient mismatch: {error}"
+        )));
     }
     Ok(BurnProbeResult {
-        backend: "burn-flex", device: "cpu", autodiff: true,
+        backend: "burn-flex",
+        device: "cpu",
+        autodiff: true,
         gradient_max_absolute_error: error,
         tensor_training_ready: true,
         tars_training_ready: false,
