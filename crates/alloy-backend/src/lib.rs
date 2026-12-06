@@ -11,6 +11,9 @@ use serde::Serialize;
 #[cfg(feature = "burn-flex")]
 mod burn_flex;
 
+#[cfg(feature = "burn-flex")]
+pub mod burn_tars;
+
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct BackendCapability {
     pub name: &'static str,
