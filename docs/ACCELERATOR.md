@@ -74,3 +74,20 @@ selection is read from the CPU-host router output; unused experts remain
 inactive in the backward graph. Identical top-k ordering at exact ties is not
 proven against PyTorch. A passed f32 reference does not authorize Burn
 optimizer training, checkpoint migration, GPU execution or distributed jobs.
+
+## v0.7 parity-guarded Burn CPU training
+
+The opt-in Burn Flex CPU f32 forward/backward implementation now drives
+ALLOY's existing sparse-aware f64 host AdamW optimizer. Each update must
+pass the independently calculated f64 oracle loss and gradient thresholds
+before weights/moments/cursor can be committed. The governed ADA Parquet
+coordinator remains the only owner of the stream and release authorization.
+
+The version-4 checkpoint envelope protects backend identity, optimizer
+moments, data cursor and source/tokenizer pins. Legacy v1-v3 CPU
+checkpoints remain readable, but switching execution backend during
+resume is explicitly rejected.
+
+No production Burn tensor optimizer, BF16/mixed precision, CUDA/ROCm,
+GPU kernels, or distributed execution has been implemented. Do not
+describe this as GPU-accelerated training.

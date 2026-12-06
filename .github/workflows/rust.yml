@@ -44,14 +44,9 @@ jobs:
           components: rustfmt, clippy
       - name: Check toolchain
         run: rustc --version && cargo --version
-      - name: Temporary v0.7 source-format capture before strict gate
+      - name: Enforce committed rustfmt and locked dependency graph
         run: |
-          cargo fmt --all
-          for source in crates/alloy-backend/src/lib.rs crates/alloy-backend/src/burn_training.rs crates/alloy-core/src/checkpoint.rs crates/alloy-core/src/trainer.rs crates/alloy-cli/src/native_packed.rs crates/alloy-cli/src/tars_trace.rs; do
-            printf 'ALLOY_V07_FORMAT:%s:' "$source"
-            base64 -w0 "$source"
-            echo
-          done
+          cargo fmt --all -- --check
           cargo metadata --locked --format-version 1 --no-deps >/dev/null
       - name: Compile workspace and Rust tests
         run: cargo test --locked --workspace --all-targets --verbose

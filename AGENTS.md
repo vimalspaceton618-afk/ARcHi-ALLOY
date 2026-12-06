@@ -66,3 +66,14 @@ Burn f32 tensor autodiff for scientific reference. Run its Rust and pinned
 Python parity fixtures. Do not advertise it as a Burn training backend:
 optimizer integration, tie-policy equivalence, BF16, CUDA, ROCm and distributed
 recovery remain separate validation gates.
+
+## v0.7 opt-in Burn Flex CPU training
+
+The native governed ADA trainer may select --backend burn-flex only when
+built with --features burn-flex. The tiny TARS f32 Burn graph computes
+gradients, and ALLOY f64 host AdamW applies the optimizer step after
+independent oracle checks. New v4 checkpoints pin backend identity;
+never silently resume a Burn checkpoint as CPU or vice versa. Keep
+synthetic ADA CI, exact disk restart, held-out evaluation and
+governance/quarantine checks. This is not CUDA/ROCm/BF16, multi-GPU,
+native Burn tensor optimizer or large-scale training.
