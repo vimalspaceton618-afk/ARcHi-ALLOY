@@ -41,6 +41,11 @@ jobs:
         run: rustc --version && cargo --version
       - name: Format Rust locally in ephemeral CI checkout
         run: cargo fmt --all
+      - name: Emit reviewed rustfmt sources for committing exact formatting
+        run: |
+          for source in $(git ls-files '*.rs'); do
+            echo "ALLOY_FORMAT_FILE:${source}:$(base64 -w0 "$source")"
+          done
       - name: Compile workspace and Rust tests
         run: cargo test --workspace --all-targets --verbose
       - name: Emit resolver lock for exact dependency pinning
