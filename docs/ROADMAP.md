@@ -3,7 +3,8 @@
 ## Current Gate 0: source-based correctness in progress
 
 - **Implemented:** Python TARS-to-Rust frozen tiny-model loss, gradient and
-  one-step AdamW numerical parity workflow, including raw named weights.
+  multi-step AdamW comparisons across four frozen CPU configurations, checking
+  gradient presence, moments, local step counts and exact Rust disk restart.
 - **Implemented:** trainable top-1 router through source-style auxiliary loss,
   deterministic tie-breaking, zero-update skipped experts, per-weight AdamW
   step accounting and independent finite-difference gradient checks.
@@ -11,8 +12,8 @@
   full small split evaluation, explicit checkpoint tokenizer/export identity,
   disk save/load restart and legacy v1 read compatibility.
 - **Still required to finish Gate 0:** representative source model configurations
-  beyond the tiny fixture; exact initialization equivalence, multi-step
-  optimization and mixed route/tie cases; complete failure-injected checkpoint
+  beyond the frozen fixtures, additional top-k tie boundaries, initialization
+  and dropout equivalence, and complete failure-injected checkpoint
   lifecycle and locked, reproducible CI evidence.
 - **Not in Gate 0:** full 32,768-vocabulary training, accelerated kernels,
   production-scale data streams, NVIDIA/AMD GPU execution or multi-node MoE.
@@ -28,10 +29,13 @@
 - Tiny FP64 Rust model trains with masked cross-entropy; production 32768-vocab data is intentionally rejected.
 - End-to-end fixture CI required to mark this stage verified.
 
-## Stage 1: production-like single-device backend — NOT IMPLEMENTED
+## Stage 1: native reader and single-device backend
+- The native packed reader streams governed ADA v0.4 Parquet shards, preserving
+  token IDs, packed loss masks and shard/row-group/row/epoch restart state.
+- See [accelerator evidence gates](ACCELERATOR.md) for the proposed backend
+  boundary. Implementation begins with an opt-in CPU parity adapter.
 - Introduce version-pinned Burn/CubeCL modules under a separate feature-gated crate.
 - Reproduce Python TARS's exact token IDs, learned positional embedding, RMSNorm epsilon, dropout, routing normalization, auxiliary loss, weight initialization, loss masking and optimizer update.
-- Consume Arrow/Parquet *packed* ADA token blocks via native Rust streaming, without staging large JSONL datasets; no silent BPE conversion.
 - Publish logits/gradients/1-step optimizer checkpoints alongside parameter-diff tolerance metrics.
 - NVIDIA and AMD single-accelerator training with BF16 compute + FP32-sensitive accumulation.
 - Block progression if BF16/FP32 numerical loss is unstable or inference/training mask semantics differ.

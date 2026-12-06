@@ -98,6 +98,43 @@ jobs:
             echo "ERROR: corrupted export pin accepted"
             exit 1
           fi
+      - name: Native Parquet integrity, checkpoint continuation, and held-out evaluation
+        run: |
+          native_args=(--release-dir /tmp/alloy-ada-release --pin "$RELEASE_SHA" --status /tmp/alloy-governance.json)
+          cli() { cargo run --locked --quiet -p alloy-cli --bin alloy -- "$@"; }
+          cli native-packed-inspect "${native_args[@]}" > /tmp/alloy-native-summary.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          native = json.loads(Path('/tmp/alloy-native-summary.json').read_text())
+          exported = json.loads(Path('/tmp/alloy-packed/manifest.json').read_text())
+          assert native['release']['tokenizer_sha256'] == exported['tokenizer_sha256']
+          assert native['release']['release_manifest_sha256'] == exported['release_manifest_sha256']
+          for split, meta in native['splits'].items():
+              assert meta['blocks'] == exported['splits'][split]['block_count']
+              assert meta['active_targets'] == exported['splits'][split]['active_targets']
+          PY
+          cli train-native-packed "${native_args[@]}" --steps 1 --out /tmp/alloy-native-restart
+          cli train-native-packed "${native_args[@]}" --steps 10 --out /tmp/alloy-native-restart \
+            --resume /tmp/alloy-native-restart/checkpoint.json
+          cli train-native-packed "${native_args[@]}" --steps 10 --out /tmp/alloy-native-full
+          cmp /tmp/alloy-native-restart/checkpoint.json /tmp/alloy-native-full/checkpoint.json
+          cli eval-native-packed "${native_args[@]}" --split validation \
+            --checkpoint /tmp/alloy-native-full/checkpoint.json
+          cp -a /tmp/alloy-ada-release /tmp/alloy-tampered
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          root = Path('/tmp/alloy-tampered')
+          manifest = json.loads((root / 'manifest.json').read_text())
+          with (root / manifest['splits']['validation']['blocks'][0]).open('ab') as stream:
+              stream.write(b'tampered')
+          PY
+          if cli native-packed-inspect --release-dir /tmp/alloy-tampered --pin "$RELEASE_SHA" \
+              --status /tmp/alloy-governance.json; then
+            echo "ERROR: tampered native Parquet split was accepted"
+            exit 1
+          fi
       - name: Verify packed resume and quarantine fail closed
         run: |
           cargo run --locked --quiet -p alloy-cli --bin alloy -- train-packed \
@@ -114,6 +151,14 @@ jobs:
             echo "ERROR: quarantined release was accepted"
             exit 1
           fi
+          if cargo run --locked --quiet -p alloy-cli --bin alloy -- train-native-packed \
+              --release-dir /tmp/alloy-ada-release --pin "$RELEASE_SHA" \
+              --status /tmp/alloy-governance.json --steps 11 --out /tmp/alloy-quarantined \
+              --resume /tmp/alloy-native-full/checkpoint.json; then
+            echo "ERROR: native resume accepted a quarantined release"
+            exit 1
+          fi
+          test ! -e /tmp/alloy-quarantined/checkpoint.json
       - name: Fail-closed impossible cluster layout
         run: |
           if cargo run --locked --quiet -p alloy-cli --bin alloy -- plan --gpus 256 --tp 2 --pp 8 --dp 16 --ep 7; then
@@ -151,10 +196,10 @@ jobs:
           curl --fail --location --retry 3 --silent --show-error \
             --output /tmp/alloy-pinned-tars/tars/neural.py \
             https://raw.githubusercontent.com/vimalspaceton618-afk/ADA/b9f5f2fdc04f9cf096c5361b758c6ab2a636f54f/Next-gen-src/Tars/tars/neural.py
-      - name: Generate independent Python TARS loss and gradient fixture
+      - name: Generate pinned Python TARS optimizer traces
         run: |
           python tools/tars_gate0_reference.py \
             --tars-root /tmp/alloy-pinned-tars \
             --output /tmp/alloy-tars-reference.json
-      - name: Fail on Python TARS versus Rust objective or gradient mismatch
+      - name: Compare CPU objectives, gradients, optimizer state, and disk restart
         run: cargo run --locked --quiet -p alloy-cli --bin alloy -- tars-parity --fixture /tmp/alloy-tars-reference.json

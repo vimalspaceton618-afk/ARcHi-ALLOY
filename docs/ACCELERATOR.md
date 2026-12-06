@@ -1,0 +1,45 @@
+# Burn/CubeCL backend evidence gates
+
+The public ALLOY CPU workspace owns the TARS numerical oracle, immutable ADA
+packed reader, and checkpoint compatibility fixtures. A future accelerator
+crate should use an opt-in Cargo feature, keep Burn/CubeCL out of the default
+build and return an explicit error for an unavailable device. Any private
+accelerator extension should live in a separate repository and consume a
+versioned public contract. The public parity and ingestion tests must run with
+synthetic inputs and open dependencies.
+
+## Proposed boundary
+
+- A device-independent training request carries model configuration, named
+  tensor layout, original token IDs and loss masks, ADA release and tokenizer
+  SHAs, and the split-local data cursor. Hardware code takes prevalidated batches
+  and returns objective components, gradients, optimizer state, and step status.
+- One coordinator owns the stream and governance checks. It advances the
+  checkpoint cursor only after the optimizer commits a successful step.
+  Accelerator checkpoints need their own version and migration tests. The
+  public CPU reader keeps loading v1 and v2 checkpoints and stores native
+  Parquet lineage in v3.
+- Keep backend selection explicit. A CPU parity adapter should use the same
+  interface and fixtures as the eventual hardware implementation. Pin the
+  selected Burn/CubeCL versions and toolchains when that adapter can compile and
+  run in CPU CI.
+
+## Evidence required before enabling devices
+
+1. **CPU numerical comparison.** Verify forward logits, masked language and
+   routing loss, gradients, sparse optimizer activity, moments, and disk
+   restart across mixed top-k, boundary ties, and packed masks. The pinned
+   traces use frozen weights, dropout zero, and a defined two-expert tie case.
+   Expand initialization, dropout and additional routing boundaries before
+   treating the adapter as interchangeable with the source.
+2. **Single device.** On explicitly authorized hardware, record exact device,
+   driver, toolchain, commit, model, precision and tolerance. Run the CPU
+   comparisons on each vendor independently and demonstrate failure-injected
+   checkpoint recovery. Publish CUDA and ROCm results independently after those
+   tests execute.
+3. **Mixed precision and scale.** Demonstrate finite gradients and reliable
+   loss, show the BF16/FP32 accumulation and optimizer policy, and repeat
+   deterministic data-cursor recovery on actual hardware. Require explicit
+   process-group ownership and tested ordering, failure and reshard behavior
+   before distributed features. A projected parameter count supplies no
+   measured training result.
