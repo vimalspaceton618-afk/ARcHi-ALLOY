@@ -103,6 +103,67 @@ mod tests {
     use super::*;
     use crate::model::ModelConfig;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn legacy_v1_without_new_identity_fields_is_readable() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let cfg = ModelConfig { vocab_size: 8, context: 2, width: 8, heads: 2,
+            ff_width: 8, layers: 1, experts: 2, top_k: 1 };
+        let model = CpuModel::new(cfg, 23).unwrap();
+        let opt = AdamW::new(model.weights.len(), 0.001).unwrap();
+        let mut payload = serde_json::to_value(TrainingState {
+            model, optimizer: opt, processed_sequences: 0,
+            training_source_sha256: "0".repeat(64),
+            release_manifest_sha256: None,
+            tokenizer_sha256: None,
+            export_manifest_sha256: None,
+        }).unwrap();
+        let obj = payload.as_object_mut().unwrap();
+        obj.remove("tokenizer_sha256");
+        obj.remove("export_manifest_sha256");
+        obj.get_mut("optimizer").unwrap().as_object_mut().unwrap()
+            .remove("individual_steps");
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let envelope = Envelope {
+            format: "alloy-cpu-checkpoint-v1".into(),
+            payload_sha256: sha256(&bytes),
+            payload_json: String::from_utf8(bytes).unwrap(),
+        };
+        let path = std::env::temp_dir().join(format!("alloy-legacy-checkpoint-{}.json",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+        let loaded = load(&path).unwrap();
+        assert!(loaded.optimizer.individual_steps.is_empty());
+        assert_eq!(loaded.tokenizer_sha256, None);
+        assert_eq!(loaded.export_manifest_sha256, None);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn v2_identity_is_restored_and_incomplete_lineage_is_refused() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let cfg = ModelConfig { vocab_size: 8, context: 2, width: 8,
+            heads: 2, ff_width: 8, layers: 1, experts: 2, top_k: 1 };
+        let model = CpuModel::new(cfg, 23).unwrap();
+        let state = TrainingState {
+            optimizer: AdamW::new(model.weights.len(), 0.001).unwrap(),
+            model, processed_sequences: 0, training_source_sha256: "0".repeat(64),
+            release_manifest_sha256: Some("a".repeat(64)),
+            tokenizer_sha256: Some("b".repeat(64)),
+            export_manifest_sha256: Some("c".repeat(64)),
+        };
+        let path = std::env::temp_dir().join(format!("alloy-v2-{}.json",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        save(&path, &state).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.tokenizer_sha256, state.tokenizer_sha256);
+        assert_eq!(loaded.export_manifest_sha256, state.export_manifest_sha256);
+        let mut damaged = loaded;
+        damaged.export_manifest_sha256 = None;
+        assert!(save(&path, &damaged).is_err());
+        fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn checkpoint_roundtrip_and_corruption_detected() {
         let cfg = ModelConfig { vocab_size: 8, context: 2, width: 2, heads: 1,
