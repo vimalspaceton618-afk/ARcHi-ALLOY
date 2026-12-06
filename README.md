@@ -2,7 +2,7 @@
 
 **Adaptive Learning, Orchestration & Yield Engine.** A Rust-first, correctness-led training runtime for [ARcHi's ADA and TARS research](https://github.com/vimalspaceton618-afk/ADA).
 
-> **Current status: v0.3.0-alpha.1 Gate-0 CPU correctness research implementation, not a 131B GPU training stack.**
+> **Current status: v0.5.0-alpha.1 experimental backend-contract implementation, not a 131B GPU training stack.**
 >
 > This repository contains a real, self-contained *tiny* causal language model: multi-head causal self-attention, learned position/token embeddings, RMSNorm, top-k SwiGLU experts, weighted routing, tied output embeddings, reverse-mode autodiff, next-token cross-entropy, gradient clipping, AdamW, training/evaluation, dataset checksums, topology validation and checkpoint/restart. It is deliberately tiny and FP64 on CPU to provide an independent correctness reference for a future accelerated implementation. A pinned small Python TARS configuration now has a forward/backward numerical comparison; full-source and GPU parity are not proven.
 
@@ -38,8 +38,36 @@ cargo run -p alloy-cli -- tars-parity --fixture /tmp/alloy-tars-reference.json
 This comparison is a **tiny frozen configuration**, not complete model-family
 equivalence. TARS source initialization, all supported architectures and
 precision/device behavior need additional reference matrices and tests.
-The runtime still has no Burn/CubeCL backend, native scalable Parquet reader,
-real GPU training, collectives, or 131B instantiation.
+The runtime has a native bounded Parquet reader and opt-in Burn Flex CPU probe,
+but no full Burn TARS training model, actual CUDA/ROCm training, collectives,
+or 131B instantiation.
+
+## v0.5 explicit backend foundation
+
+This milestone introduces the `alloy-backend` crate and a `TrainBackend`
+contract. The existing governed native-Parquet training path now calls the
+`CpuOracle` backend rather than embedding its own optimizer update. One
+backend operation commits a model and optimizer update before the coordinator
+advances the data cursor or publishes a checkpoint.
+
+The **only backend authorized to train TARS** is `cpu-oracle` (FP64).
+Requests for `--backend cuda`, `rocm`, `burn-flex`, and `auto` are
+rejected. No GPU fallback is permitted.
+
+Burn 0.22.1 is pinned as an **optional** dependency. The `burn-flex` feature
+runs a small CPU autodiff numerical probe against ALLOY's independent scalar
+reverse-mode implementation. The probe does *not* implement TARS/MoE training
+and cannot establish CUDA, ROCm, BF16, or distributed readiness.
+
+```bash
+cargo run --locked -p alloy-cli -- backend-capabilities
+cargo test --locked -p alloy-backend --features burn-flex
+cargo run --locked -p alloy-cli --features burn-flex -- burn-flex-probe
+```
+
+The next acceptance gate is a complete TARS neural-model port to Burn Flex,
+validated against pinned Python source **before** opening CUDA and ROCm
+hardware testing. [See the accelerator engineering gates](docs/ACCELERATOR.md).
 
 ## Quick start
 
