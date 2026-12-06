@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 /// weight remains a future parity-contract milestone.
 pub const ROUTER_AUX_WEIGHT: f64 = 0.01;
 
+type ObjectiveResult = (f64, f64, Option<Vec<f64>>, Vec<bool>);
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelConfig {
     pub vocab_size: usize,
@@ -162,7 +164,7 @@ impl CpuModel {
 
     fn compute_masked(
         &self, tokens: &[usize], targets: &[usize], mask: &[bool], backward: bool,
-    ) -> Result<(f64, f64, Option<Vec<f64>>, Vec<bool>)> {
+    ) -> Result<ObjectiveResult> {
         self.validate()?;
         let c = &self.config;
         if tokens.len() != targets.len() || mask.len() != tokens.len()
@@ -178,9 +180,9 @@ impl CpuModel {
         for layer in &layout.layers {
             for expert in &layer.experts {
                 let n = c.width * c.ff_width;
-                for j in expert.gate..expert.gate + n { activity[j] = false; }
-                for j in expert.up..expert.up + n { activity[j] = false; }
-                for j in expert.down..expert.down + n { activity[j] = false; }
+                activity[expert.gate..expert.gate + n].fill(false);
+                activity[expert.up..expert.up + n].fill(false);
+                activity[expert.down..expert.down + n].fill(false);
             }
         }
         let mut auxiliary_sum = t.leaf(0.0);
@@ -252,9 +254,9 @@ impl CpuModel {
                 for (slot, &expert_idx) in selected.iter().enumerate() {
                     let expert = layer.experts[expert_idx];
                     let n = c.width * c.ff_width;
-                    for j in expert.gate..expert.gate + n { activity[j] = true; }
-                    for j in expert.up..expert.up + n { activity[j] = true; }
-                    for j in expert.down..expert.down + n { activity[j] = true; }
+                    activity[expert.gate..expert.gate + n].fill(true);
+                    activity[expert.up..expert.up + n].fill(true);
+                    activity[expert.down..expert.down + n].fill(true);
                     let gated = linear(&mut t, &normalized, &w, expert.gate, c.ff_width);
                     let up = linear(&mut t, &normalized, &w, expert.up, c.ff_width);
                     let mut middle = Vec::new();
