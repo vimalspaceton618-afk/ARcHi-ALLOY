@@ -261,17 +261,6 @@ jobs:
         with:
           toolchain: "1.100.0"
           components: rustfmt, clippy
-      - name: Temporary canonical Rustfmt output for v0.6 review
-        run: |
-          cargo fmt --all
-          echo "ALLOY_FORMAT_BEGIN"
-          printf 'ALLOY_FORMAT_V06_B64='
-          base64 -w0 crates/alloy-backend/src/burn_tars.rs
-          echo
-          printf 'ALLOY_FORMAT_CLI_B64='
-          base64 -w0 crates/alloy-cli/src/main.rs
-          echo
-          echo "ALLOY_FORMAT_END"
       - name: Build and test opt-in Burn Flex CPU gradient probe
         run: cargo test --locked -p alloy-backend --features burn-flex
       - name: Lint opt-in Burn backend
