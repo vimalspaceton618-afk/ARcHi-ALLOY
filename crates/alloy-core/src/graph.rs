@@ -26,19 +26,35 @@ pub struct Tape {
 }
 
 impl Tape {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
 
     fn push(&mut self, value: f64, op: Op) -> usize {
         let id = self.nodes.len();
-        self.nodes.push(Node { value, grad: 0.0, op });
+        self.nodes.push(Node {
+            value,
+            grad: 0.0,
+            op,
+        });
         id
     }
 
-    pub fn leaf(&mut self, value: f64) -> usize { self.push(value, Op::Leaf) }
-    pub fn value(&self, id: usize) -> f64 { self.nodes[id].value }
-    pub fn grad(&self, id: usize) -> f64 { self.nodes[id].grad }
-    pub fn len(&self) -> usize { self.nodes.len() }
-    pub fn is_empty(&self) -> bool { self.nodes.is_empty() }
+    pub fn leaf(&mut self, value: f64) -> usize {
+        self.push(value, Op::Leaf)
+    }
+    pub fn value(&self, id: usize) -> f64 {
+        self.nodes[id].value
+    }
+    pub fn grad(&self, id: usize) -> f64 {
+        self.nodes[id].grad
+    }
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
 
     pub fn add(&mut self, a: usize, b: usize) -> usize {
         self.push(self.value(a) + self.value(b), Op::Add(a, b))
@@ -52,12 +68,20 @@ impl Tape {
     pub fn div(&mut self, a: usize, b: usize) -> usize {
         self.push(self.value(a) / self.value(b), Op::Div(a, b))
     }
-    pub fn exp(&mut self, a: usize) -> usize { self.push(self.value(a).exp(), Op::Exp(a)) }
-    pub fn ln(&mut self, a: usize) -> usize { self.push(self.value(a).ln(), Op::Ln(a)) }
+    pub fn exp(&mut self, a: usize) -> usize {
+        self.push(self.value(a).exp(), Op::Exp(a))
+    }
+    pub fn ln(&mut self, a: usize) -> usize {
+        self.push(self.value(a).ln(), Op::Ln(a))
+    }
     pub fn sigmoid(&mut self, a: usize) -> usize {
         let x = self.value(a);
-        let v = if x >= 0.0 { 1.0 / (1.0 + (-x).exp()) }
-                else { let y = x.exp(); y / (1.0 + y) };
+        let v = if x >= 0.0 {
+            1.0 / (1.0 + (-x).exp())
+        } else {
+            let y = x.exp();
+            y / (1.0 + y)
+        };
         self.push(v, Op::Sigmoid(a))
     }
     pub fn rsqrt(&mut self, a: usize) -> usize {
@@ -69,30 +93,34 @@ impl Tape {
     }
 
     pub fn backward(&mut self, root: usize) {
-        for node in &mut self.nodes { node.grad = 0.0; }
+        for node in &mut self.nodes {
+            node.grad = 0.0;
+        }
         self.nodes[root].grad = 1.0;
         for id in (0..=root).rev() {
             let node = self.nodes[id];
             let g = node.grad;
-            if g == 0.0 { continue; }
+            if g == 0.0 {
+                continue;
+            }
             match node.op {
                 Op::Leaf => (),
                 Op::Add(a, b) => {
                     self.nodes[a].grad += g;
                     self.nodes[b].grad += g;
-                },
+                }
                 Op::Sub(a, b) => {
                     self.nodes[a].grad += g;
                     self.nodes[b].grad -= g;
-                },
+                }
                 Op::Mul(a, b) => {
                     self.nodes[a].grad += g * self.nodes[b].value;
                     self.nodes[b].grad += g * self.nodes[a].value;
-                },
+                }
                 Op::Div(a, b) => {
                     self.nodes[a].grad += g / self.nodes[b].value;
                     self.nodes[b].grad -= g * self.nodes[a].value / self.nodes[b].value.powi(2);
-                },
+                }
                 Op::Exp(a) => self.nodes[a].grad += g * node.value,
                 Op::Ln(a) => self.nodes[a].grad += g / self.nodes[a].value,
                 Op::Sigmoid(a) => self.nodes[a].grad += g * node.value * (1.0 - node.value),

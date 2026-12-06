@@ -12,10 +12,21 @@ pub struct MeshPlan {
 }
 impl MeshPlan {
     pub fn validate(&self) -> Result<()> {
-        if [self.total_devices, self.tensor, self.pipeline, self.data, self.expert].contains(&0)
-            || self.tensor.checked_mul(self.pipeline).and_then(|n| n.checked_mul(self.data))
+        if [
+            self.total_devices,
+            self.tensor,
+            self.pipeline,
+            self.data,
+            self.expert,
+        ]
+        .contains(&0)
+            || self
+                .tensor
+                .checked_mul(self.pipeline)
+                .and_then(|n| n.checked_mul(self.data))
                 != Some(self.total_devices)
-            || self.data % self.expert != 0 {
+            || self.data % self.expert != 0
+        {
             return Err(error("Invalid TP×PP×DP topology or EP does not divide DP"));
         }
         Ok(())
@@ -34,11 +45,18 @@ mod tests {
     use super::*;
     #[test]
     fn validates_reference_layout() {
-        let layout = MeshPlan { total_devices: 256, tensor: 2, pipeline: 8, data: 16, expert: 8 };
+        let layout = MeshPlan {
+            total_devices: 256,
+            tensor: 2,
+            pipeline: 8,
+            data: 16,
+            expert: 8,
+        };
         assert_eq!(layout.replication_groups().unwrap(), 2);
         let raw_gib = layout.estimate_state_gib(131_687_321_600, 16).unwrap();
         assert!(raw_gib > 1900.0);
-        let mut bad = layout.clone(); bad.expert = 7;
+        let mut bad = layout.clone();
+        bad.expert = 7;
         assert!(bad.validate().is_err());
     }
 }

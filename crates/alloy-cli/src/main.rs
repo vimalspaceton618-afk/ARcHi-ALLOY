@@ -4,24 +4,32 @@ use alloy_core::{
     data::Corpus,
     error,
     mesh::MeshPlan,
-    packed,
     model::{CpuModel, ModelConfig},
+    packed,
     trainer::{self, evaluate},
     Result,
 };
-use std::{env, fs, path::{Path, PathBuf}, process::Command};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 const DEMO: &str = include_str!("../../../fixtures/tiny.jsonl");
 
 fn option(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2).find(|pair| pair[0] == flag).map(|pair| pair[1].clone())
+    args.windows(2)
+        .find(|pair| pair[0] == flag)
+        .map(|pair| pair[1].clone())
 }
 fn needed(args: &[String], flag: &str) -> Result<String> {
     option(args, flag).ok_or_else(|| error(format!("Missing required {flag}")))
 }
 fn number(args: &[String], flag: &str, default: usize) -> Result<usize> {
     match option(args, flag) {
-        Some(value) => Ok(value.parse::<usize>().map_err(|_| error(format!("Invalid {flag}")))?),
+        Some(value) => Ok(value
+            .parse::<usize>()
+            .map_err(|_| error(format!("Invalid {flag}")))?),
         None => Ok(default),
     }
 }
@@ -29,8 +37,16 @@ fn out_dir(args: &[String]) -> PathBuf {
     PathBuf::from(option(args, "--out").unwrap_or_else(|| "alloy-run".to_owned()))
 }
 fn reference_config() -> ModelConfig {
-    ModelConfig { vocab_size: 256, context: 4, width: 4, heads: 2, ff_width: 6,
-        layers: 1, experts: 2, top_k: 2 }
+    ModelConfig {
+        vocab_size: 256,
+        context: 4,
+        width: 4,
+        heads: 2,
+        ff_width: 6,
+        layers: 1,
+        experts: 2,
+        top_k: 2,
+    }
 }
 
 fn train_corpus(args: &[String], demo: bool) -> Result<(Corpus, PathBuf)> {
@@ -56,7 +72,9 @@ fn train_corpus(args: &[String], demo: bool) -> Result<(Corpus, PathBuf)> {
 fn run_train(args: &[String], demo: bool) -> Result<()> {
     let (corpus, dir) = train_corpus(args, demo)?;
     let steps = number(args, "--steps", 3)?;
-    if steps == 0 || steps > 1000 { return Err(error("CPU oracle requires 1..=1000 steps")); }
+    if steps == 0 || steps > 1000 {
+        return Err(error("CPU oracle requires 1..=1000 steps"));
+    }
     let checkpoint_path = dir.join("checkpoint.json");
     fs::create_dir_all(&dir)?;
     let mut state: TrainingState = if let Some(previous) = option(args, "--resume") {
@@ -65,27 +83,32 @@ fn run_train(args: &[String], demo: bool) -> Result<()> {
         trainer::initialize(&corpus, CpuModel::new(reference_config(), 2026)?, 0.01)?
     };
     if state.model.config != reference_config() {
-        return Err(error("Checkpoint architecture differs from CPU oracle configuration"));
+        return Err(error(
+            "Checkpoint architecture differs from CPU oracle configuration",
+        ));
     }
     let before = evaluate(&state.model, &corpus, 2)?;
     let losses = trainer::train_to_step(&mut state, &corpus, steps as u64)?;
     // Only save after successful training. No raw documents are stored.
     checkpoint::save(&checkpoint_path, &state)?;
     let after = evaluate(&state.model, &corpus, 2)?;
-    println!("{}", serde_json::json!({
-        "status":"trained_cpu_reference",
-        "steps_total":state.optimizer.step,
-        "steps_executed":losses.len(),
-        "loss_before":before,
-        "loss_after":after,
-        "parameters":state.model.weights.len(),
-        "backend":"rust-cpu-f64-oracle",
-        "checkpoint":checkpoint_path.display().to_string(),
-        "dataset_sha256":state.training_source_sha256,
-        "release_manifest_sha256":state.release_manifest_sha256,
-        "gpu_trained":false,
-        "131b_trained":false
-    }));
+    println!(
+        "{}",
+        serde_json::json!({
+            "status":"trained_cpu_reference",
+            "steps_total":state.optimizer.step,
+            "steps_executed":losses.len(),
+            "loss_before":before,
+            "loss_after":after,
+            "parameters":state.model.weights.len(),
+            "backend":"rust-cpu-f64-oracle",
+            "checkpoint":checkpoint_path.display().to_string(),
+            "dataset_sha256":state.training_source_sha256,
+            "release_manifest_sha256":state.release_manifest_sha256,
+            "gpu_trained":false,
+            "131b_trained":false
+        })
+    );
     Ok(())
 }
 fn run_eval(args: &[String]) -> Result<()> {
@@ -98,7 +121,9 @@ fn run_eval(args: &[String]) -> Result<()> {
         let pin = needed(args, "--pin")?;
         let split = option(args, "--split").unwrap_or_else(|| "validation".to_owned());
         if split == "train" {
-            return Err(error("Evaluation requires held-out validation or test split"));
+            return Err(error(
+                "Evaluation requires held-out validation or test split",
+            ));
         }
         Corpus::from_ada_export(&dir, &pin, &split, state.model.config.context)?
     };
@@ -107,11 +132,16 @@ fn run_eval(args: &[String]) -> Result<()> {
             return Err(error("Evaluation release differs from training checkpoint"));
         }
     } else if corpus.release_sha256.is_some() {
-        return Err(error("Synthetic checkpoint cannot silently evaluate on external data"));
+        return Err(error(
+            "Synthetic checkpoint cannot silently evaluate on external data",
+        ));
     }
     let score = evaluate(&state.model, &corpus, 5)?;
-    println!("{}", serde_json::json!({"split":corpus.split,"loss":score,"steps":state.optimizer.step,
-        "release":state.release_manifest_sha256,"backend":"rust-cpu-f64-oracle"}));
+    println!(
+        "{}",
+        serde_json::json!({"split":corpus.split,"loss":score,"steps":state.optimizer.step,
+        "release":state.release_manifest_sha256,"backend":"rust-cpu-f64-oracle"})
+    );
     Ok(())
 }
 fn run_plan(args: &[String]) -> Result<()> {
@@ -123,16 +153,19 @@ fn run_plan(args: &[String]) -> Result<()> {
         expert: number(args, "--ep", 8)?,
     };
     mesh.validate()?;
-    println!("{}", serde_json::json!({
-        "topology":mesh,
-        "expert_replica_groups":mesh.replication_groups()?,
-        "reference_parameters":ModelConfig::projected_131b_reference_count(),
-        "estimated_raw_training_state_gib":mesh.estimate_state_gib(
-            ModelConfig::projected_131b_reference_count(), 16)?,
-        "topology_only":true,
-        "gpu_memory_fit_verified":false,
-        "distributed_execution_implemented":false
-    }));
+    println!(
+        "{}",
+        serde_json::json!({
+            "topology":mesh,
+            "expert_replica_groups":mesh.replication_groups()?,
+            "reference_parameters":ModelConfig::projected_131b_reference_count(),
+            "estimated_raw_training_state_gib":mesh.estimate_state_gib(
+                ModelConfig::projected_131b_reference_count(), 16)?,
+            "topology_only":true,
+            "gpu_memory_fit_verified":false,
+            "distributed_execution_implemented":false
+        })
+    );
     Ok(())
 }
 
@@ -147,10 +180,16 @@ fn verify_ada_governance(args: &[String], release_pin: &str) -> Result<()> {
     let script = "import sys; from pathlib import Path; \
         from ada_datasets.release_governance import assert_release_active; \
         assert_release_active(Path(sys.argv[1]),sys.argv[2])";
-    let result = Command::new(python).arg("-c").arg(script)
-        .arg(&status).arg(release_pin).status()?;
+    let result = Command::new(python)
+        .arg("-c")
+        .arg(script)
+        .arg(&status)
+        .arg(release_pin)
+        .status()?;
     if !result.success() {
-        return Err(error("ADA release is inactive, quarantined, or its status cannot be verified"));
+        return Err(error(
+            "ADA release is inactive, quarantined, or its status cannot be verified",
+        ));
     }
     Ok(())
 }
@@ -165,8 +204,14 @@ fn packed_args(args: &[String], split: &str) -> Result<(Corpus, packed::PackedIn
 
 fn packed_reference_config(info: &packed::PackedInfo) -> ModelConfig {
     ModelConfig {
-        vocab_size: info.vocab_size, context: info.sequence_length,
-        width: 2, heads: 1, ff_width: 3, layers: 1, experts: 2, top_k: 1,
+        vocab_size: info.vocab_size,
+        context: info.sequence_length,
+        width: 2,
+        heads: 1,
+        ff_width: 3,
+        layers: 1,
+        experts: 2,
+        top_k: 1,
     }
 }
 
@@ -192,7 +237,9 @@ fn run_packed_train(args: &[String]) -> Result<()> {
         trainer::initialize(&corpus, CpuModel::new(expected.clone(), 2026)?, 0.005)?
     };
     if state.model.config != expected {
-        return Err(error("Resume checkpoint does not match packed BPE vocabulary/context"));
+        return Err(error(
+            "Resume checkpoint does not match packed BPE vocabulary/context",
+        ));
     }
     trainer::verify_source(&state, &corpus)?;
     let before = evaluate(&state.model, &corpus, 1)?;
@@ -203,48 +250,58 @@ fn run_packed_train(args: &[String]) -> Result<()> {
     let checkpoint_path = dir.join("checkpoint.json");
     checkpoint::save(&checkpoint_path, &state)?;
     let after = evaluate(&state.model, &corpus, 1)?;
-    println!("{}", serde_json::json!({
-        "status": "trained_cpu_packed_bpe_reference",
-        "backend": "rust-cpu-f64-oracle",
-        "steps": state.optimizer.step,
-        "steps_executed": losses.len(),
-        "loss_before": before,
-        "loss_after": after,
-        "tokens_vocab": summary.vocab_size,
-        "context": summary.sequence_length,
-        "tokenizer_sha256": summary.tokenizer_sha256,
-        "release_sha256": summary.release_manifest_sha256,
-        "export_manifest_sha256": summary.export_manifest_sha256,
-        "checkpoint": checkpoint_path.display().to_string(),
-        "cuda_or_rocm": false,
-        "source_tars_parity_proven": false
-    }));
+    println!(
+        "{}",
+        serde_json::json!({
+            "status": "trained_cpu_packed_bpe_reference",
+            "backend": "rust-cpu-f64-oracle",
+            "steps": state.optimizer.step,
+            "steps_executed": losses.len(),
+            "loss_before": before,
+            "loss_after": after,
+            "tokens_vocab": summary.vocab_size,
+            "context": summary.sequence_length,
+            "tokenizer_sha256": summary.tokenizer_sha256,
+            "release_sha256": summary.release_manifest_sha256,
+            "export_manifest_sha256": summary.export_manifest_sha256,
+            "checkpoint": checkpoint_path.display().to_string(),
+            "cuda_or_rocm": false,
+            "source_tars_parity_proven": false
+        })
+    );
     Ok(())
 }
 
 fn run_packed_eval(args: &[String]) -> Result<()> {
     let split = option(args, "--split").unwrap_or_else(|| "validation".to_owned());
-    if split == "train" { return Err(error("Packed evaluation must use validation or test")); }
+    if split == "train" {
+        return Err(error("Packed evaluation must use validation or test"));
+    }
     let state = checkpoint::load(Path::new(&needed(args, "--checkpoint")?))?;
     let (corpus, summary) = packed_args(args, &split)?;
     if state.release_manifest_sha256.as_deref() != Some(summary.release_manifest_sha256.as_str())
         || state.tokenizer_sha256.as_deref() != Some(summary.tokenizer_sha256.as_str())
         || state.export_manifest_sha256.as_deref() != Some(summary.export_manifest_sha256.as_str())
-        || state.model.config != packed_reference_config(&summary) {
-        return Err(error("Packed evaluation checkpoint/architecture/release mismatch"));
+        || state.model.config != packed_reference_config(&summary)
+    {
+        return Err(error(
+            "Packed evaluation checkpoint/architecture/release mismatch",
+        ));
     }
-    println!("{}", serde_json::json!({
-        "split": split,
-        "loss": evaluate(&state.model, &corpus, usize::MAX)?,
-        "evaluated_blocks": corpus.sequences.len(),
-        "supervised_tokens": corpus.sequences.iter()
-            .map(|row| row.loss_mask.iter().filter(|&&active| active).count()).sum::<usize>(),
-        "steps": state.optimizer.step,
-        "release_sha256": summary.release_manifest_sha256
-    }));
+    println!(
+        "{}",
+        serde_json::json!({
+            "split": split,
+            "loss": evaluate(&state.model, &corpus, usize::MAX)?,
+            "evaluated_blocks": corpus.sequences.len(),
+            "supervised_tokens": corpus.sequences.iter()
+                .map(|row| row.loss_mask.iter().filter(|&&active| active).count()).sum::<usize>(),
+            "steps": state.optimizer.step,
+            "release_sha256": summary.release_manifest_sha256
+        })
+    );
     Ok(())
 }
-
 
 /// Compare ALLOY's gradient semantics with a fixture produced by the actual
 /// pinned Python TARS implementation. Independent reference, no GPU required.
@@ -266,12 +323,16 @@ fn run_tars_parity(args: &[String]) -> Result<()> {
     let mut model = CpuModel { config, weights };
     model.validate()?;
     if expected_gradients.len() != model.weights.len() {
-        return Err(error("Python fixture gradient count differs from Rust model"));
+        return Err(error(
+            "Python fixture gradient count differs from Rust model",
+        ));
     }
     let (language, auxiliary, total) = model.loss_components_masked(&tokens, &targets, &mask)?;
     let (objective, actual_gradients) = model.loss_and_grad_masked(&tokens, &targets, &mask)?;
     let get = |name: &str| -> Result<f64> {
-        fixture[name].as_f64().ok_or_else(|| error(format!("Missing {name}")))
+        fixture[name]
+            .as_f64()
+            .ok_or_else(|| error(format!("Missing {name}")))
     };
     let reference_lm = get("language_loss")?;
     let reference_aux = get("router_aux_loss")?;
@@ -288,13 +349,18 @@ fn run_tars_parity(args: &[String]) -> Result<()> {
     let relative_l2 = (diff_sq / ref_sq.max(1e-30)).sqrt();
     let expected_after: Vec<f64> = serde_json::from_value(fixture["after_adamw"].clone())?;
     if expected_after.len() != model.weights.len() {
-        return Err(error("Python optimizer fixture weight count differs from Rust"));
+        return Err(error(
+            "Python optimizer fixture weight count differs from Rust",
+        ));
     }
     let (_, update_gradients, activity) =
         model.loss_and_grad_masked_with_activity(&tokens, &targets, &mask)?;
     let mut adamw = alloy_core::optim::AdamW::new(model.weights.len(), 0.005)?;
     adamw.update_with_activity(&mut model, &update_gradients, &activity, 1.0)?;
-    let adamw_max_abs = model.weights.iter().zip(expected_after.iter())
+    let adamw_max_abs = model
+        .weights
+        .iter()
+        .zip(expected_after.iter())
         .map(|(&actual, &reference)| (actual - reference).abs())
         .fold(0.0f64, f64::max);
     let pass = (language - reference_lm).abs() <= 1e-4
@@ -304,30 +370,36 @@ fn run_tars_parity(args: &[String]) -> Result<()> {
         && relative_l2 <= 5e-3
         && max_abs <= 5e-4
         && adamw_max_abs <= 5e-5;
-    println!("{}", serde_json::json!({
-        "reference":fixture["reference"],
-        "parameters":model.weights.len(),
-        "language_loss":language,
-        "reference_language_loss":reference_lm,
-        "auxiliary_loss":auxiliary,
-        "reference_auxiliary_loss":reference_aux,
-        "total_loss":objective,
-        "reference_total_loss":reference_total,
-        "gradient_relative_l2":relative_l2,
-        "gradient_max_absolute_error":max_abs,
-        "adamw_step_max_absolute_error":adamw_max_abs,
-        "passed":pass,
-        "backend":"rust-cpu-f64-oracle",
-        "precision_note":"Python TARS RMSNorm explicitly accumulates variance in FP32"
-    }));
+    println!(
+        "{}",
+        serde_json::json!({
+            "reference":fixture["reference"],
+            "parameters":model.weights.len(),
+            "language_loss":language,
+            "reference_language_loss":reference_lm,
+            "auxiliary_loss":auxiliary,
+            "reference_auxiliary_loss":reference_aux,
+            "total_loss":objective,
+            "reference_total_loss":reference_total,
+            "gradient_relative_l2":relative_l2,
+            "gradient_max_absolute_error":max_abs,
+            "adamw_step_max_absolute_error":adamw_max_abs,
+            "passed":pass,
+            "backend":"rust-cpu-f64-oracle",
+            "precision_note":"Python TARS RMSNorm explicitly accumulates variance in FP32"
+        })
+    );
     if !pass {
-        return Err(error("Python TARS / Rust training-objective numerical parity failed"));
+        return Err(error(
+            "Python TARS / Rust training-objective numerical parity failed",
+        ));
     }
     Ok(())
 }
 
 fn usage() {
-    println!(r#"ARcHi ALLOY-RS v0.3-gate0 — correctness-first Rust training runtime
+    println!(
+        r#"ARcHi ALLOY-RS v0.3-gate0 — correctness-first Rust training runtime
 Commands:
   alloy demo [--steps 3] [--out alloy-run] [--resume CHECKPOINT]
   alloy train --export PRIVATE_DIR --pin SHA64 --governance-reviewed --experimental-byte-adapter [--steps 3] [--out DIR] [--resume CHECKPOINT]
@@ -346,11 +418,15 @@ training and checkpoint recovery. It does not run Burn, CUDA, ROCm, NCCL, RCCL,
 FSDP, BF16 or production 131B training. The release document adapter uses byte
 token IDs in the original document adapter. Packed commands use approved BPE
 IDs, masked loss and live ADA release-governance verification through Python. Neither
-path is a production 131B/GPU trainer."#);
+path is a production 131B/GPU trainer."#
+    );
 }
 fn run() -> Result<()> {
     let mut args = env::args().skip(1).collect::<Vec<_>>();
-    if args.is_empty() { usage(); return Ok(()); }
+    if args.is_empty() {
+        usage();
+        return Ok(());
+    }
     let command = args.remove(0);
     match command.as_str() {
         "demo" => run_train(&args, true),
@@ -358,22 +434,28 @@ fn run() -> Result<()> {
         "eval" => run_eval(&args),
         "inspect" => {
             let state = checkpoint::load(Path::new(&needed(&args, "--checkpoint")?))?;
-            println!("{}", serde_json::json!({
-                "config":state.model.config,
-                "parameters":state.model.weights.len(),
-                "steps":state.optimizer.step,
-                "corpus_sha256":state.training_source_sha256,
-                "release_sha256":state.release_manifest_sha256,
-                "checkpoint_verified":true
-            }));
+            println!(
+                "{}",
+                serde_json::json!({
+                    "config":state.model.config,
+                    "parameters":state.model.weights.len(),
+                    "steps":state.optimizer.step,
+                    "corpus_sha256":state.training_source_sha256,
+                    "release_sha256":state.release_manifest_sha256,
+                    "checkpoint_verified":true
+                })
+            );
             Ok(())
-        },
+        }
         "plan" => run_plan(&args),
         "tars-parity" => run_tars_parity(&args),
         "packed-inspect" => run_packed_inspect(&args),
         "train-packed" => run_packed_train(&args),
         "eval-packed" => run_packed_eval(&args),
-        "-h" | "--help" | "help" => { usage(); Ok(()) },
+        "-h" | "--help" | "help" => {
+            usage();
+            Ok(())
+        }
         _ => Err(error(format!("Unknown command: {command}"))),
     }
 }
