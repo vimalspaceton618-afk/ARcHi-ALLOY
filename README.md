@@ -42,6 +42,24 @@ The runtime has a native bounded Parquet reader and opt-in Burn Flex CPU probe,
 but no full Burn TARS training model, actual CUDA/ROCm training, collectives,
 or 131B instantiation.
 
+## v0.6 experimental full tiny TARS Burn graph
+
+The opt-in Burn Flex CPU feature now includes a separate f32 *tiny TARS*
+forward/backward graph: learned token/position embeddings, causal multi-head
+attention, RMSNorm, top-K sparse SwiGLU MoE, differentiable router
+auxiliary load-balancing loss, tied output embeddings and masked next-token
+cross-entropy. Its weights are imported using the audited Python TARS
+flattened named-weight layout. Gradients are computed by Burn autodiff.
+
+Run `cargo run --locked -p alloy-cli --features burn-flex -- burn-tars-parity`
+to check against the independent ALLOY f64 CPU oracle. The reference CI also
+checks frozen non-tie first-step results against pinned Python TARS traces.
+
+The implementation is deliberately *not* a production training backend:
+no Burn optimizer and checkpoint integration, no verified tie-ordering
+equivalence, no GPU/BF16/multi-node work. Device requests for Burn, CUDA and
+ROCm training still fail closed.
+
 ## v0.5 explicit backend foundation
 
 This milestone introduces the `alloy-backend` crate and a `TrainBackend`

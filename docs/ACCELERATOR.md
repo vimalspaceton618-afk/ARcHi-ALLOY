@@ -65,3 +65,12 @@ feature-gated kernels be introduced and hardware-tested independently.
    process-group ownership and tested ordering, failure and reshard behavior
    before distributed features. A projected parameter count supplies no
    measured training result.
+
+## v0.6 tiny TARS Burn reference scope
+
+Burn Flex executes the actual small causal attention + MoE tensor graph,
+with Rust f64 oracle and pinned Python first-step parity gates. Sparse expert
+selection is read from the CPU-host router output; unused experts remain
+inactive in the backward graph. Identical top-k ordering at exact ties is not
+proven against PyTorch. A passed f32 reference does not authorize Burn
+optimizer training, checkpoint migration, GPU execution or distributed jobs.
