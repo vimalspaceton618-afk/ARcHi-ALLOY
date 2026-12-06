@@ -2,13 +2,18 @@ name: ALLOY Rust integrity
 
 on:
   push:
-    branches: ["main", "feat/**"]
+    branches: ["main"]
   pull_request:
     branches: ["main"]
   workflow_dispatch:
 
 permissions:
   contents: read
+
+# A PR revision produces one workflow, not duplicate push + PR notifications.
+concurrency:
+  group: alloy-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   cpu-reference:
@@ -225,6 +230,16 @@ jobs:
             --output /tmp/alloy-tars-reference.json
       - name: Compare CPU objectives, gradients, optimizer state, and disk restart
         run: cargo run --locked --quiet -p alloy-cli --bin alloy -- tars-parity --fixture /tmp/alloy-tars-reference.json
+      - name: Compare Burn Flex full tiny TARS graph against pinned Python trace
+        run: |
+          cargo run --locked --quiet -p alloy-cli --features burn-flex --             burn-tars-parity --fixture /tmp/alloy-tars-reference.json             > /tmp/alloy-burn-tars-python.json
+          python - <<'PY'
+          import json
+          p = json.load(open("/tmp/alloy-burn-tars-python.json", encoding="utf-8"))
+          assert p["passed"] and p["checked_cases"] >= 3
+          assert p["all_expert_presence_match"]
+          assert not p["training_backend_enabled"]
+          PY
 
   burn-flex-cpu:
     runs-on: ubuntu-latest
@@ -246,10 +261,30 @@ jobs:
         with:
           toolchain: "1.100.0"
           components: rustfmt, clippy
+      - name: Temporary canonical Rustfmt output for v0.6 review
+        run: |
+          cargo fmt --all
+          echo "ALLOY_FORMAT_BEGIN"
+          printf 'ALLOY_FORMAT_V06_B64='
+          base64 -w0 crates/alloy-backend/src/burn_tars.rs
+          echo
+          printf 'ALLOY_FORMAT_CLI_B64='
+          base64 -w0 crates/alloy-cli/src/main.rs
+          echo
+          echo "ALLOY_FORMAT_END"
       - name: Build and test opt-in Burn Flex CPU gradient probe
         run: cargo test --locked -p alloy-backend --features burn-flex
       - name: Lint opt-in Burn backend
         run: cargo clippy --locked -p alloy-backend --all-targets --features burn-flex -- -D warnings
+      - name: Run native Burn Flex TARS forward/backward parity against Rust oracle
+        run: |
+          cargo run --locked --quiet -p alloy-cli --features burn-flex -- burn-tars-parity             > /tmp/alloy-burn-tars-oracle.json
+          python - <<'PY'
+          import json
+          r = json.load(open("/tmp/alloy-burn-tars-oracle.json", encoding="utf-8"))
+          assert r["passed"] and r["selected_expert_presence_equal"]
+          assert not r["training_backend_enabled"]
+          PY
       - name: Run Burn Flex diagnostics with explicit device selection
         run: |
           cargo run --locked --quiet -p alloy-cli --features burn-flex -- burn-flex-probe \
