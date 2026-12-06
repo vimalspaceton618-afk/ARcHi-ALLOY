@@ -32,7 +32,9 @@ impl TrainingState {
                 || self.native_cursor.is_none()
                 || self.release_manifest_sha256.is_none()
             {
-                return Err(error("Unsupported or incomplete checkpoint backend identity"));
+                return Err(error(
+                    "Unsupported or incomplete checkpoint backend identity",
+                ));
             }
         }
         if self.processed_sequences != self.optimizer.step {
@@ -130,7 +132,9 @@ pub fn load(path: &Path) -> Result<TrainingState> {
     let envelope: Envelope = serde_json::from_slice(&fs::read(path)?)?;
     if !matches!(
         envelope.format.as_str(),
-        "alloy-cpu-checkpoint-v1" | "alloy-cpu-checkpoint-v2" | "alloy-cpu-checkpoint-v3"
+        "alloy-cpu-checkpoint-v1"
+            | "alloy-cpu-checkpoint-v2"
+            | "alloy-cpu-checkpoint-v3"
             | "alloy-cpu-checkpoint-v4"
     ) {
         return Err(error("Unsupported checkpoint schema"));
@@ -144,7 +148,9 @@ pub fn load(path: &Path) -> Result<TrainingState> {
     if (envelope.format == "alloy-cpu-checkpoint-v3")
         != (state.native_cursor.is_some() && state.training_backend.is_none())
     {
-        return Err(error("Unexpected native ADA cursor/backend for checkpoint schema"));
+        return Err(error(
+            "Unexpected native ADA cursor/backend for checkpoint schema",
+        ));
     }
     if (envelope.format == "alloy-cpu-checkpoint-v4")
         != (state.training_backend.as_deref() == Some("burn-flex-cpu-f32"))

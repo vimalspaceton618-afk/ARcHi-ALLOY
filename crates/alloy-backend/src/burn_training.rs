@@ -6,12 +6,7 @@
 //! optimizer mutation. A future Burn GPU/TARS optimizer is a separate milestone.
 
 use super::{burn_tars, StepReport, TrainBackend};
-use alloy_core::{
-    checkpoint::TrainingState,
-    data::Sequence,
-    error,
-    Result,
-};
+use alloy_core::{checkpoint::TrainingState, data::Sequence, error, Result};
 
 #[derive(Clone, Copy, Debug)]
 pub struct BurnFlexTraining;
@@ -40,11 +35,10 @@ impl TrainBackend for BurnFlexTraining {
             &batch.target,
             &batch.loss_mask,
         )?;
-        let (lm, aux, oracle) = state.model.loss_components_masked(
-            &batch.input,
-            &batch.target,
-            &batch.loss_mask,
-        )?;
+        let (lm, aux, oracle) =
+            state
+                .model
+                .loss_components_masked(&batch.input, &batch.target, &batch.loss_mask)?;
         let (_, reference_grads, presence) = state.model.loss_and_grad_masked_with_activity(
             &batch.input,
             &batch.target,
@@ -177,7 +171,10 @@ mod tests {
         assert_eq!(state.optimizer.step, 3);
         assert_eq!(state.training_backend.as_deref(), Some("burn-flex-cpu-f32"));
         assert!(state.optimizer.first.iter().any(|x| *x != 0.0));
-        assert_eq!(state.optimizer.individual_steps.len(), state.model.weights.len());
+        assert_eq!(
+            state.optimizer.individual_steps.len(),
+            state.model.weights.len()
+        );
     }
 
     #[test]
@@ -194,7 +191,9 @@ mod tests {
                 epoch: 0,
             });
         }
-        BurnFlexTraining.train_step(&mut interrupted, &sequences[0]).unwrap();
+        BurnFlexTraining
+            .train_step(&mut interrupted, &sequences[0])
+            .unwrap();
         interrupted.native_cursor = Some(Cursor {
             shard_index: 0,
             row_group: 0,
@@ -203,11 +202,17 @@ mod tests {
         });
         let path = std::env::temp_dir().join(format!(
             "alloy-v4-burn-restart-{}.json",
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
         ));
         checkpoint::save(&path, &interrupted).unwrap();
         let mut resumed = checkpoint::load(&path).unwrap();
-        assert_eq!(resumed.training_backend.as_deref(), Some("burn-flex-cpu-f32"));
+        assert_eq!(
+            resumed.training_backend.as_deref(),
+            Some("burn-flex-cpu-f32")
+        );
         for (index, batch) in sequences.iter().enumerate().skip(1) {
             BurnFlexTraining.train_step(&mut resumed, batch).unwrap();
             resumed.native_cursor = Some(Cursor {
@@ -217,7 +222,10 @@ mod tests {
                 epoch: 0,
             });
         }
-        assert_eq!(serde_json::to_vec(&resumed).unwrap(), serde_json::to_vec(&continuous).unwrap());
+        assert_eq!(
+            serde_json::to_vec(&resumed).unwrap(),
+            serde_json::to_vec(&continuous).unwrap()
+        );
         fs::remove_file(path).unwrap();
     }
 

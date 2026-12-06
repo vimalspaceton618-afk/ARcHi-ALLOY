@@ -156,7 +156,9 @@ pub fn select_training_backend(name: &str) -> Result<SelectedBackend> {
         #[cfg(feature = "burn-flex")]
         "burn-flex" => Ok(SelectedBackend::BurnFlex(burn_training::BurnFlexTraining)),
         #[cfg(not(feature = "burn-flex"))]
-        "burn-flex" => Err(error("Burn Flex CPU training disabled; build with --features burn-flex")),
+        "burn-flex" => Err(error(
+            "Burn Flex CPU training disabled; build with --features burn-flex",
+        )),
         "cuda" => Err(error(
             "CUDA training backend is unavailable; no GPU kernels or parity verified",
         )),

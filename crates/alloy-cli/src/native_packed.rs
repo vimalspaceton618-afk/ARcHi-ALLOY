@@ -82,7 +82,9 @@ pub fn train(args: &[String]) -> Result<()> {
         }
     };
     if state.training_backend.as_deref().unwrap_or("cpu-oracle") != backend.name() {
-        return Err(error("Requested backend differs from immutable checkpoint backend"));
+        return Err(error(
+            "Requested backend differs from immutable checkpoint backend",
+        ));
     }
     let cursor = validate_checkpoint(&state, info)?;
     let mut stream = release.stream("train", cursor, true)?;
