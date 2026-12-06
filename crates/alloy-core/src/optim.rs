@@ -97,6 +97,36 @@ impl AdamW {
 mod tests {
     use super::*;
     use crate::model::ModelConfig;
+
+    #[test]
+    fn absent_expert_parameters_skip_moments_decay_and_local_step() {
+        let cfg = ModelConfig { vocab_size: 16, context: 3, width: 8, heads: 2,
+            ff_width: 8, layers: 1, experts: 3, top_k: 1 };
+        let mut model = CpuModel::new(cfg, 19).unwrap();
+        let mut reference_model = model.clone();
+        let mut opt = AdamW::new(model.weights.len(), 0.02).unwrap();
+        let mut reference_opt = AdamW::new(model.weights.len(), 0.02).unwrap();
+        let gradient = vec![0.5; model.weights.len()];
+        let before = model.weights.clone();
+        let mut first_active = vec![false; gradient.len()];
+        first_active[0] = true;
+        opt.update_with_activity(&mut model, &gradient, &first_active, 1.0).unwrap();
+        assert_eq!(opt.individual_steps[0], 1);
+        assert_eq!(opt.individual_steps[1], 0);
+        assert_eq!(model.weights[1], before[1]);
+        assert_eq!(opt.first[1], 0.0);
+        assert_eq!(opt.second[1], 0.0);
+        let mut second_active = vec![false; gradient.len()];
+        second_active[1] = true;
+        opt.update_with_activity(&mut model, &gradient, &second_active, 1.0).unwrap();
+        reference_opt.update_with_activity(
+            &mut reference_model, &gradient, &second_active, 1.0).unwrap();
+        assert_eq!(model.weights[1], reference_model.weights[1]);
+        assert_eq!(opt.individual_steps[0], 1);
+        assert_eq!(opt.individual_steps[1], 1);
+        assert_eq!(opt.step, 2);
+    }
+
     #[test]
     fn step_increments_once_and_changes_parameters() {
         let cfg = ModelConfig { vocab_size: 16, context: 3, width: 4, heads: 2,
