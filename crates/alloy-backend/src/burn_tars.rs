@@ -24,6 +24,7 @@ pub struct BurnTarsResult {
     pub gradients: Vec<f64>,
     pub present: Vec<bool>,
     pub logits: Vec<f64>,
+    pub routes: Vec<Vec<Vec<usize>>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -38,7 +39,7 @@ pub struct BurnTarsParity {
     pub gradient_relative_l2: f64,
     pub selected_expert_presence_equal: bool,
     pub passed: bool,
-    pub training_backend_enabled: bool,
+    pub optimizer_executed: bool,
 }
 
 #[derive(Clone)]
@@ -296,6 +297,7 @@ pub fn forward_backward(
         rows.push(embedding + position_embedding);
     }
     let mut hidden = Tensor::cat(rows, 0);
+    let mut routes = Vec::with_capacity(c.layers);
     let mut auxiliary_layers = Vec::with_capacity(c.layers);
     for block in &parameters.blocks {
         let normalized = rmsnorm(hidden.clone(), &parameters, block.norm1);
@@ -361,6 +363,7 @@ pub fn forward_backward(
                 + importance.clone().slice([0..1, expert_id..expert_id + 1])
                     * (c.experts as f32 * mean_load);
         }
+        routes.push(selected);
         auxiliary_layers.push(layer_aux);
     }
     let normalized = rmsnorm(hidden, &parameters, parameters.final_norm);
@@ -401,6 +404,7 @@ pub fn forward_backward(
         gradients,
         present,
         logits: logits_data,
+        routes,
     })
 }
 
@@ -449,27 +453,32 @@ pub fn parity(
         gradient_relative_l2: relative_l2,
         selected_expert_presence_equal: exact_presence,
         passed,
-        training_backend_enabled: false,
+        optimizer_executed: false,
     })
 }
 
-/// Quantitative first-step validation against the *pinned actual Python TARS*
-/// trace producer. Exact zero-logit ties are deliberately not claimed here:
-/// PyTorch topk has independent tie ordering, so that case is left to the
-/// existing source-faithful f64 oracle and a future device tie-policy test.
-#[derive(Debug, Clone, Serialize)]
+/// Replay every Python step from the initial weights, without teacher forcing.
+/// The exact two-expert tie is a fixture, not a general PyTorch ordering rule.
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct PythonBurnParity {
     pub checked_cases: usize,
-    pub skipped_tie_cases: usize,
+    pub checked_steps: usize,
+    pub max_logit_abs: f64,
     pub max_language_loss_abs: f64,
     pub max_router_aux_loss_abs: f64,
     pub max_total_loss_abs: f64,
     pub max_gradient_abs: f64,
     pub max_gradient_relative_l2: f64,
+    pub max_norm_abs: f64,
+    pub max_weight_abs: f64,
+    pub max_first_abs: f64,
+    pub max_second_abs: f64,
     pub all_expert_presence_match: bool,
+    pub all_clocks_match: bool,
+    pub all_routes_match: bool,
     pub passed: bool,
     pub device: &'static str,
-    pub training_backend_enabled: bool,
+    pub optimizer: &'static str,
 }
 
 #[derive(serde::Deserialize)]
@@ -482,6 +491,13 @@ struct PythonTraceCase {
 
 #[derive(serde::Deserialize)]
 struct PythonStep {
+    routes: Vec<Vec<Vec<usize>>>,
+    logits: Vec<f64>,
+    gradient_norm: f64,
+    after_adamw: Vec<f64>,
+    first: Vec<f64>,
+    second: Vec<f64>,
+    individual_steps: Vec<u64>,
     input: Vec<usize>,
     target: Vec<usize>,
     mask: Vec<bool>,
@@ -492,81 +508,128 @@ struct PythonStep {
     present: Vec<bool>,
 }
 
+fn max_error(actual: &[f64], expected: &[f64]) -> Result<f64> {
+    if actual.len() != expected.len() || actual.is_empty() {
+        return Err(error("Python trace tensor shape mismatch"));
+    }
+    actual
+        .iter()
+        .zip(expected)
+        .try_fold(0.0_f64, |max, (a, b)| {
+            let delta = (a - b).abs();
+            if !delta.is_finite() {
+                return Err(error("Non-finite Python parity delta"));
+            }
+            Ok(max.max(delta))
+        })
+}
+
 pub fn check_python_fixture(fixture: serde_json::Value) -> Result<PythonBurnParity> {
     if fixture["reference"] != "Python TARS tars.neural.TarsSparseTransformer" {
         return Err(error("Unrecognized Python TARS reference source"));
     }
     let cases: Vec<PythonTraceCase> = serde_json::from_value(fixture["cases"].clone())?;
     let mut report = PythonBurnParity {
-        checked_cases: 0,
-        skipped_tie_cases: 0,
-        max_language_loss_abs: 0.0,
-        max_router_aux_loss_abs: 0.0,
-        max_total_loss_abs: 0.0,
-        max_gradient_abs: 0.0,
-        max_gradient_relative_l2: 0.0,
         all_expert_presence_match: true,
-        passed: false,
+        all_clocks_match: true,
+        all_routes_match: true,
         device: "burn-flex-cpu-f32",
-        training_backend_enabled: false,
+        optimizer: "tensor-adamw-f32",
+        ..Default::default()
     };
+    let mut names = std::collections::BTreeSet::new();
     for case in cases {
-        if case.name.contains("boundary_tie") {
-            report.skipped_tie_cases += 1;
-            continue;
+        if !names.insert(case.name.clone()) || case.steps.len() < 2 {
+            return Err(error("Expected distinct multi-step Python cases"));
         }
-        let step = case
-            .steps
-            .first()
-            .ok_or_else(|| error("Empty source parity trace"))?;
-        let model = CpuModel {
+        let mut model = CpuModel {
             config: case.config,
             weights: case.weights,
         };
-        let result = forward_backward(&model, &step.input, &step.target, &step.mask)
-            .map_err(|e| error(format!("Python parity {}: {e}", case.name)))?;
-        if result.gradients.len() != step.gradients.len()
-            || result.present.len() != step.present.len()
-        {
-            return Err(error(format!(
-                "Python parity {} mismatched gradient dimensions",
-                case.name
-            )));
+        for w in &mut model.weights {
+            *w = f64::from(*w as f32);
         }
-        let mut error_squared = 0.0;
-        let mut reference_squared = 0.0;
-        for (&actual, &expected) in result.gradients.iter().zip(&step.gradients) {
-            let diff = (actual - expected).abs();
-            if !diff.is_finite() {
-                return Err(error(
-                    "Burn/Python parity produced a non-finite gradient delta",
-                ));
+        let mut opt = alloy_core::optim::AdamW::new(model.weights.len(), 0.005)?;
+        for step in case.steps {
+            let result =
+                forward_backward(&model, &step.input, &step.target, &step.mask).map_err(|e| {
+                    error(format!(
+                        "Python parity {} step {}: {e}",
+                        case.name,
+                        opt.step + 1
+                    ))
+                })?;
+            report.max_logit_abs = report
+                .max_logit_abs
+                .max(max_error(&result.logits, &step.logits)?);
+            report.max_gradient_abs = report
+                .max_gradient_abs
+                .max(max_error(&result.gradients, &step.gradients)?);
+            let delta = result
+                .gradients
+                .iter()
+                .zip(&step.gradients)
+                .map(|(a, b)| (a - b).powi(2))
+                .sum::<f64>();
+            let reference = step.gradients.iter().map(|x| x * x).sum::<f64>();
+            let relative = (delta / reference.max(1e-30)).sqrt();
+            if !relative.is_finite() {
+                return Err(error("Non-finite gradient relative error"));
             }
-            report.max_gradient_abs = report.max_gradient_abs.max(diff);
-            error_squared += diff * diff;
-            reference_squared += expected * expected;
+            report.max_gradient_relative_l2 = report.max_gradient_relative_l2.max(relative);
+            report.max_language_loss_abs = report
+                .max_language_loss_abs
+                .max((result.language_loss - step.language_loss).abs());
+            report.max_router_aux_loss_abs = report
+                .max_router_aux_loss_abs
+                .max((result.router_aux_loss - step.router_aux_loss).abs());
+            report.max_total_loss_abs = report
+                .max_total_loss_abs
+                .max((result.total_loss - step.total_loss).abs());
+            report.all_expert_presence_match &= result.present == step.present;
+            let norm = super::burn_adamw::update(
+                &mut model,
+                &mut opt,
+                &result.gradients,
+                &result.present,
+            )?;
+            report.max_norm_abs = report.max_norm_abs.max((norm - step.gradient_norm).abs());
+            report.max_weight_abs = report
+                .max_weight_abs
+                .max(max_error(&model.weights, &step.after_adamw)?);
+            report.max_first_abs = report
+                .max_first_abs
+                .max(max_error(&opt.first, &step.first)?);
+            report.max_second_abs = report
+                .max_second_abs
+                .max(max_error(&opt.second, &step.second)?);
+            report.all_routes_match &= result.routes == step.routes;
+            report.all_clocks_match &= opt.individual_steps == step.individual_steps;
+            report.checked_steps += 1;
         }
-        let relative = (error_squared / reference_squared.max(1e-30)).sqrt();
-        report.max_gradient_relative_l2 = report.max_gradient_relative_l2.max(relative);
-        report.max_language_loss_abs = report
-            .max_language_loss_abs
-            .max((result.language_loss - step.language_loss).abs());
-        report.max_router_aux_loss_abs = report
-            .max_router_aux_loss_abs
-            .max((result.router_aux_loss - step.router_aux_loss).abs());
-        report.max_total_loss_abs = report
-            .max_total_loss_abs
-            .max((result.total_loss - step.total_loss).abs());
-        report.all_expert_presence_match &= result.present == step.present;
         report.checked_cases += 1;
     }
-    report.passed = report.checked_cases >= 3
+    report.passed = [
+        "gate0_top2",
+        "top1_sparse",
+        "two_expert_boundary_tie",
+        "all_experts_two_layers",
+    ]
+    .iter()
+    .all(|&n| names.contains(n))
+        && report.max_logit_abs <= 1e-4
         && report.max_language_loss_abs <= 3e-3
         && report.max_router_aux_loss_abs <= 3e-3
         && report.max_total_loss_abs <= 3e-3
-        && report.max_gradient_abs <= 3e-3
-        && report.max_gradient_relative_l2 <= 2e-2
-        && report.all_expert_presence_match;
+        && report.max_gradient_abs <= 5e-4
+        && report.max_gradient_relative_l2 <= 5e-3
+        && report.max_norm_abs <= 5e-4
+        && report.max_weight_abs <= 5e-5
+        && report.max_first_abs <= 5e-5
+        && report.max_second_abs <= 5e-7
+        && report.all_expert_presence_match
+        && report.all_routes_match
+        && report.all_clocks_match;
     Ok(report)
 }
 

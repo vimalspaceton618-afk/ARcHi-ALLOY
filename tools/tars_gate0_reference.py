@@ -63,11 +63,21 @@ def trace(module, torch, *, name, experts, top_k, layers, samples, tie=False):
     weights = flatten(lambda p: p.detach())
     optimizer = torch.optim.AdamW(net.parameters(), lr=0.005, betas=(0.9, 0.999),
                                   eps=1e-8, weight_decay=0.01, foreach=False)
+    # Reproduce the pinned SparseMoE selection from each actual router output.
+    # Detach the hook input so recording a route cannot change the graph.
+    routes = []
+
+    def record_routes(_module, _inputs, logits):
+        probabilities = torch.softmax(logits.detach(), dim=-1)
+        routes.append(torch.topk(probabilities, top_k, dim=-1).indices.tolist())
+
+    hooks = [block.moe.router.register_forward_hook(record_routes) for block in net.blocks]
     steps = []
     for tokens, targets, mask in samples:
         optimizer.zero_grad(set_to_none=True)
         # ADA targets are already shifted and use ADA token roles. The
         # source labels API shifts targets and assumes ByteTokenizer IDs.
+        routes.clear()
         forward = net(torch.tensor([tokens], dtype=torch.long))
         active = torch.tensor(mask, dtype=torch.bool)
         language = torch.nn.functional.cross_entropy(
@@ -86,6 +96,8 @@ def trace(module, torch, *, name, experts, top_k, layers, samples, tie=False):
 
         steps.append({
             "input": tokens, "target": targets, "mask": mask,
+            "routes": list(routes),
+            "logits": forward["logits"].detach().reshape(-1).tolist(),
             "language_loss": language.item(), "router_aux_loss": auxiliary.item(),
             "total_loss": total.item(), "gradient_norm": norm.item(),
             "gradients": gradients, "present": present,
@@ -94,6 +106,8 @@ def trace(module, torch, *, name, experts, top_k, layers, samples, tie=False):
             "second": flatten(lambda p: state_tensor(p, "exp_avg_sq")),
             "individual_steps": flatten(counter),
         })
+    for hook in hooks:
+        hook.remove()
     if name == "top1_sparse":
         patterns = {tuple(step["present"]) for step in steps}
         if len(patterns) < 2 or not any(not flag for flag in steps[0]["present"]):

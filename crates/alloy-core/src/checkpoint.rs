@@ -4,6 +4,9 @@ use crate::{data::sha256, error, model::CpuModel, optim::AdamW, Result};
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, path::Path};
 
+pub const BURN_HOST: &str = "burn-flex-cpu-f32";
+pub const BURN_TENSOR: &str = "burn-flex-cpu-f32-tensor-adamw";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TrainingState {
     pub model: CpuModel,
@@ -28,7 +31,8 @@ impl TrainingState {
         self.model.validate()?;
         self.optimizer.validate(self.model.weights.len())?;
         if let Some(backend) = self.training_backend.as_deref() {
-            if backend != "burn-flex-cpu-f32"
+            if !matches!(backend, BURN_HOST | BURN_TENSOR)
+                || self.optimizer.individual_steps.len() != self.model.weights.len()
                 || self.native_cursor.is_none()
                 || self.release_manifest_sha256.is_none()
             {
@@ -36,6 +40,20 @@ impl TrainingState {
                     "Unsupported or incomplete checkpoint backend identity",
                 ));
             }
+        }
+        if self.training_backend.as_deref() == Some(BURN_TENSOR)
+            && (!self
+                .model
+                .weights
+                .iter()
+                .chain(&self.optimizer.first)
+                .chain(&self.optimizer.second)
+                .all(|&x| f64::from(x as f32) == x)
+                || self.optimizer.second.iter().any(|&x| x < 0.0))
+        {
+            return Err(error(
+                "Tensor checkpoint requires exact FP32 weights and valid FP32 moments",
+            ));
         }
         if self.processed_sequences != self.optimizer.step {
             return Err(error("Training cursor and optimizer step disagree"));
@@ -76,19 +94,21 @@ struct Envelope {
     payload_sha256: String,
     payload_json: String,
 }
+fn format_for(state: &TrainingState) -> &'static str {
+    match state.training_backend.as_deref() {
+        Some(BURN_TENSOR) => "alloy-cpu-checkpoint-v5",
+        Some(BURN_HOST) => "alloy-cpu-checkpoint-v4",
+        _ if state.native_cursor.is_some() => "alloy-cpu-checkpoint-v3",
+        _ if state.export_manifest_sha256.is_some() => "alloy-cpu-checkpoint-v2",
+        _ => "alloy-cpu-checkpoint-v1",
+    }
+}
+
 pub fn save(path: &Path, state: &TrainingState) -> Result<()> {
     state.validate()?;
     let serialized = serde_json::to_vec(state)?;
     let envelope = Envelope {
-        format: if state.training_backend.as_deref() == Some("burn-flex-cpu-f32") {
-            "alloy-cpu-checkpoint-v4".to_owned()
-        } else if state.native_cursor.is_some() {
-            "alloy-cpu-checkpoint-v3".to_owned()
-        } else if state.export_manifest_sha256.is_some() {
-            "alloy-cpu-checkpoint-v2".to_owned()
-        } else {
-            "alloy-cpu-checkpoint-v1".to_owned()
-        },
+        format: format_for(state).into(),
         payload_sha256: sha256(&serialized),
         payload_json: String::from_utf8(serialized)?,
     };
@@ -130,39 +150,14 @@ pub fn load(path: &Path) -> Result<TrainingState> {
         return Err(error("Symlinked checkpoint not allowed"));
     }
     let envelope: Envelope = serde_json::from_slice(&fs::read(path)?)?;
-    if !matches!(
-        envelope.format.as_str(),
-        "alloy-cpu-checkpoint-v1"
-            | "alloy-cpu-checkpoint-v2"
-            | "alloy-cpu-checkpoint-v3"
-            | "alloy-cpu-checkpoint-v4"
-    ) {
-        return Err(error("Unsupported checkpoint schema"));
-    }
     let digest = sha256(envelope.payload_json.as_bytes());
     if digest != envelope.payload_sha256 {
         return Err(error("Checkpoint integrity failure"));
     }
     let state: TrainingState = serde_json::from_str(&envelope.payload_json)?;
     state.validate()?;
-    if (envelope.format == "alloy-cpu-checkpoint-v3")
-        != (state.native_cursor.is_some() && state.training_backend.is_none())
-    {
-        return Err(error(
-            "Unexpected native ADA cursor/backend for checkpoint schema",
-        ));
-    }
-    if (envelope.format == "alloy-cpu-checkpoint-v4")
-        != (state.training_backend.as_deref() == Some("burn-flex-cpu-f32"))
-    {
-        return Err(error("Burn Flex checkpoint requires version-4 envelope"));
-    }
-    if envelope.format == "alloy-cpu-checkpoint-v2"
-        && (state.tokenizer_sha256.is_none() || state.export_manifest_sha256.is_none())
-    {
-        return Err(error(
-            "Version-2 checkpoint is missing packed-release lineage",
-        ));
+    if envelope.format != format_for(&state) {
+        return Err(error("Checkpoint schema does not match backend or lineage"));
     }
     Ok(state)
 }

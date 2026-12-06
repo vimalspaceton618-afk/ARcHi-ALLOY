@@ -56,6 +56,30 @@ pub fn inspect(args: &[String]) -> Result<()> {
 }
 
 pub fn train(args: &[String]) -> Result<()> {
+    // Reject misspelled backend/resume flags before defaults can start a different run.
+    let mut seen = std::collections::BTreeSet::new();
+    for pair in args.chunks(2) {
+        let flag = pair[0].as_str();
+        if !matches!(
+            flag,
+            "--release-dir"
+                | "--pin"
+                | "--status"
+                | "--python"
+                | "--steps"
+                | "--out"
+                | "--backend"
+                | "--checkpoint-every"
+                | "--resume"
+        ) || pair.len() != 2
+            || pair[1].starts_with("--")
+            || !seen.insert(flag)
+        {
+            return Err(error(format!(
+                "Unknown, repeated or incomplete training option: {flag}"
+            )));
+        }
+    }
     let release = open(args)?;
     let info = release.info();
     let target = number(args, "--steps", 1)? as u64;
@@ -64,10 +88,13 @@ pub fn train(args: &[String]) -> Result<()> {
     }
     let backend =
         select_training_backend(option(args, "--backend").as_deref().unwrap_or("cpu-oracle"))?;
+    let cadence = number(args, "--checkpoint-every", 0)? as u64;
+    let path = out_dir(args).join("checkpoint.json");
     let mut state = if let Some(path) = option(args, "--resume") {
         checkpoint::load(Path::new(&path))?
     } else {
-        let model = CpuModel::new(config(info), 2026)?;
+        let mut model = CpuModel::new(config(info), 2026)?;
+        backend.initialize_weights(&mut model);
         TrainingState {
             optimizer: AdamW::new(model.weights.len(), 0.005)?,
             model,
@@ -77,8 +104,7 @@ pub fn train(args: &[String]) -> Result<()> {
             tokenizer_sha256: Some(info.tokenizer_sha256.clone()),
             export_manifest_sha256: None,
             native_cursor: Some(Cursor::default()),
-            training_backend: (backend.name() == "burn-flex-cpu-f32")
-                .then(|| "burn-flex-cpu-f32".to_owned()),
+            training_backend: (backend.name() != "cpu-oracle").then(|| backend.name().to_owned()),
         }
     };
     if state.training_backend.as_deref().unwrap_or("cpu-oracle") != backend.name() {
@@ -98,15 +124,18 @@ pub fn train(args: &[String]) -> Result<()> {
             .ok_or_else(|| error("ADA training split is empty"))?;
         backend.train_step(&mut state, &row)?;
         state.native_cursor = Some(stream.cursor());
+        if cadence != 0 && state.optimizer.step < target && state.optimizer.step % cadence == 0 {
+            release.check_active()?;
+            checkpoint::save(&path, &state)?;
+        }
     }
     release.check_active()?;
-    let path = out_dir(args).join("checkpoint.json");
     checkpoint::save(&path, &state)?;
     println!(
         "{}",
         serde_json::json!({
             "backend": backend.name(), "checkpoint": path, "release": info,
-            "precision": if backend.name() == "burn-flex-cpu-f32" {
+            "precision": if backend.name() == checkpoint::BURN_TENSOR { "f32 Burn graph + f32 tensor AdamW" } else if backend.name() == checkpoint::BURN_HOST {
                 "f32 Burn graph + f64 AdamW host state"
             } else {
                 "f64 CPU scalar oracle"
@@ -158,4 +187,26 @@ pub fn evaluate(args: &[String]) -> Result<()> {
         })
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_options_cannot_silently_select_default_training() {
+        for line in [
+            "--backend=cuda",
+            "--backend",
+            "--backend cpu-oracle --backend burn-flex-tensor",
+            "--resume --steps",
+            "--checkpoint-every",
+        ] {
+            let args: Vec<_> = line.split_whitespace().map(str::to_owned).collect();
+            assert!(train(&args)
+                .unwrap_err()
+                .to_string()
+                .contains("training option"));
+        }
+    }
 }

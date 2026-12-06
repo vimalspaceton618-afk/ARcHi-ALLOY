@@ -36,12 +36,22 @@
   boundary. Implementation begins with an opt-in CPU parity adapter.
 - **Implemented as a small probe:** a version-pinned Burn 0.22.1 Flex CPU
   tensor-autodiff check and an explicit fail-closed backend contract.
-- **Not implemented:** the full TARS neural model on Burn/CubeCL,
+- **Not implemented:** production-size TARS on CubeCL,
   any NVIDIA/AMD GPU training or device-specific performance validation.
 - Reproduce Python TARS's exact token IDs, learned positional embedding, RMSNorm epsilon, dropout, routing normalization, auxiliary loss, weight initialization, loss masking and optimizer update.
 - Publish logits/gradients/1-step optimizer checkpoints alongside parameter-diff tolerance metrics.
 - NVIDIA and AMD single-accelerator training with BF16 compute + FP32-sensitive accumulation.
 - Block progression if BF16/FP32 numerical loss is unstable or inference/training mask semantics differ.
+
+## v0.8 Burn Flex tensor AdamW and recovery
+
+- FP32 clipping, sparse moments and updates with an independent FP64 check.
+- Backend-bound v5 checkpoints, periodic publication and recovery after
+  verifier failure. Existing v1 through v4 formats keep their original paths.
+- Compare ordered routes, logits, losses, gradients, weights, moments and
+  clocks across all 15 pinned updates. See [results](ACCELERATOR.md).
+- Next, expand source initialization, dropout and tie coverage. Keep CUDA
+  and ROCm disabled until each passes its own hardware and recovery tests.
 
 ## v0.7: Burn Flex CPU training and restart — IMPLEMENTED
 
@@ -52,8 +62,7 @@
   continuation are integrated with backend-bound version-4 checkpoints.
 - CI demonstrates uninterrupted versus resumed identical checkpoints,
   held-out evaluation, and fail-closed backend switching.
-- GPU kernels, BF16, production-scale vocabulary, native Burn tensor
-  optimizer state and distributed training remain unimplemented.
+- This backend retains host FP64 optimizer state for compatibility.
 
 ## Stage 2: distributed runtime — NOT IMPLEMENTED
 - Rust collective abstraction with tested NCCL and RCCL bindings, no mixed-vendor all-to-all claims.
