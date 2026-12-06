@@ -21,10 +21,20 @@ def main():
     p.add_argument("--tars-root", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
     args = p.parse_args()
-    sys.path.insert(0, str(args.tars_root.resolve()))
+    import importlib.util
     import torch
     import torch.nn.functional as F
-    from tars.neural import NeuralConfig, TarsSparseTransformer
+    # Load the exact pinned neural.py without package __init__ side effects.
+    spec = importlib.util.spec_from_file_location(
+        "alloy_pinned_tars_neural", args.tars_root / "tars" / "neural.py"
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError("Cannot load pinned TARS source")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    NeuralConfig = module.NeuralConfig
+    TarsSparseTransformer = module.TarsSparseTransformer
 
     torch.manual_seed(6731)
     config = NeuralConfig(
