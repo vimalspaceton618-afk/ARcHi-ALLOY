@@ -426,6 +426,68 @@ mod tests {
         assert!(model.loss_and_grad_masked(&[1, 2, 3], &[4, 5, 6], &[false, false, false]).is_err());
         assert!(model.loss_and_grad_masked(&[1, 2, 3], &[4, 5, 6], &[true]).is_err());
     }
+
+    #[test]
+    fn top_one_router_gets_auxiliary_gradient_and_inactive_experts_are_absent() {
+        let config = ModelConfig { vocab_size: 16, context: 3, width: 8,
+            heads: 2, ff_width: 8, layers: 1, experts: 3, top_k: 1 };
+        let mut model = CpuModel::new(config.clone(), 123).unwrap();
+        let layout = Layout::from_config(&config);
+        // Make all tokens identical to force a reproducible imbalanced route.
+        model.weights[layout.token_embedding..layout.position_embedding].fill(0.2);
+        model.weights[layout.position_embedding..layout.layers[0].norm1].fill(0.0);
+        let router = layout.layers[0].router;
+        model.weights[router..router + config.width * config.experts].fill(0.0);
+        model.weights[router] = 0.7;
+        let (loss, gradients, active) = model.loss_and_grad_masked_with_activity(
+            &[1, 2, 3], &[4, 5, 6], &[true, true, false]).unwrap();
+        assert!(loss.is_finite());
+        let router_grad: f64 = gradients[router..router + config.width * config.experts]
+            .iter().map(|x| x.abs()).sum();
+        assert!(router_grad > 1e-9, "top-1 router must learn via TARS auxiliary loss");
+        let mut selected = 0;
+        for expert in &layout.layers[0].experts {
+            let n = config.width * config.ff_width;
+            let presence = active[expert.gate..expert.gate + n].iter().all(|&x| x);
+            if presence { selected += 1; } else {
+                assert!(active[expert.gate..expert.gate + n].iter().all(|&x| !x));
+                assert!(active[expert.up..expert.up + n].iter().all(|&x| !x));
+                assert!(active[expert.down..expert.down + n].iter().all(|&x| !x));
+            }
+        }
+        assert_eq!(selected, 1);
+        let (language, aux, total) = model.loss_components_masked(
+            &[1, 2, 3], &[4, 5, 6], &[true, true, false]).unwrap();
+        assert!(aux > 0.0);
+        assert!((language + ROUTER_AUX_WEIGHT * aux - total).abs() < 1e-12);
+        let mut positive = model.clone();
+        let mut negative = model.clone();
+        let epsilon = 1e-5;
+        positive.weights[router] += epsilon;
+        negative.weights[router] -= epsilon;
+        let finite_difference = (positive.loss_components_masked(
+            &[1, 2, 3], &[4, 5, 6], &[true, true, false]).unwrap().2
+            - negative.loss_components_masked(
+            &[1, 2, 3], &[4, 5, 6], &[true, true, false]).unwrap().2)
+            / (2.0 * epsilon);
+        assert!((finite_difference - gradients[router]).abs() < 1e-6,
+            "router gradient must agree with finite difference");
+    }
+
+    #[test]
+    fn causal_prefix_is_unchanged_by_future_tokens_or_masked_labels() {
+        let config = ModelConfig { vocab_size: 16, context: 3, width: 8,
+            heads: 2, ff_width: 8, layers: 1, experts: 3, top_k: 2 };
+        let model = CpuModel::new(config, 44).unwrap();
+        let prefix = model.loss_masked(&[1], &[4], &[true]).unwrap();
+        let with_future = model.loss_masked(&[1, 2, 3], &[4, 5, 6],
+            &[true, false, false]).unwrap();
+        assert!((prefix - with_future).abs() < 1e-12);
+        let alternate_labels = model.loss_masked(&[1, 2, 3], &[4, 10, 15],
+            &[true, false, false]).unwrap();
+        assert_eq!(with_future, alternate_labels);
+    }
+
     #[test]
     fn invalid_configuration_rejected() {
         let mut c = ModelConfig::default();
