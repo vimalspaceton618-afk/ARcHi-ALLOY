@@ -24,9 +24,18 @@ jobs:
           # Fetch the actual branch ref: direct SHA fetch can lag after GitHub API writes.
           ref: ${{ github.head_ref || github.ref_name }}
           clean: false
+      - name: Verify GitHub event commit identity
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD" || {
+            echo "Checked-out branch advanced past this CI event; fail closed"
+            exit 1
+          }
       - name: Use stable Rust
         uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: "1.100.0"
           components: rustfmt, clippy
       - name: Check toolchain
         run: rustc --version && cargo --version
@@ -111,3 +120,41 @@ jobs:
             echo "ERROR: invalid expert topology unexpectedly accepted"
             exit 1
           fi
+
+  tars-reference-parity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Initialize Git with SHA-256 object format
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.head_ref || github.ref_name }}
+          clean: false
+      - name: Verify source commit
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pinned CPU-only PyTorch
+        run: python -m pip install "torch==2.6.0" --index-url https://download.pytorch.org/whl/cpu
+      - name: Get pinned TARS reference source only
+        run: |
+          mkdir -p /tmp/alloy-pinned-tars/tars
+          curl --fail --location --retry 3 --silent --show-error \
+            --output /tmp/alloy-pinned-tars/tars/neural.py \
+            https://raw.githubusercontent.com/vimalspaceton618-afk/ADA/b9f5f2fdc04f9cf096c5361b758c6ab2a636f54f/Next-gen-src/Tars/tars/neural.py
+      - name: Generate independent Python TARS loss and gradient fixture
+        run: |
+          python tools/tars_gate0_reference.py \
+            --tars-root /tmp/alloy-pinned-tars \
+            --output /tmp/alloy-tars-reference.json
+      - name: Fail on Python TARS versus Rust objective or gradient mismatch
+        run: cargo run --quiet -p alloy-cli --bin alloy -- tars-parity --fixture /tmp/alloy-tars-reference.json
