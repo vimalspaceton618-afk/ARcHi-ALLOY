@@ -62,6 +62,8 @@ pub fn train(args: &[String]) -> Result<()> {
     if !(1..=1000).contains(&target) {
         return Err(error("Native packed CPU oracle requires 1..=1000 steps"));
     }
+    let backend =
+        select_training_backend(option(args, "--backend").as_deref().unwrap_or("cpu-oracle"))?;
     let mut state = if let Some(path) = option(args, "--resume") {
         checkpoint::load(Path::new(&path))?
     } else {
@@ -75,10 +77,13 @@ pub fn train(args: &[String]) -> Result<()> {
             tokenizer_sha256: Some(info.tokenizer_sha256.clone()),
             export_manifest_sha256: None,
             native_cursor: Some(Cursor::default()),
+            training_backend: (backend.name() == "burn-flex-cpu-f32")
+                .then(|| "burn-flex-cpu-f32".to_owned()),
         }
     };
-    let backend =
-        select_training_backend(option(args, "--backend").as_deref().unwrap_or("cpu-oracle"))?;
+    if state.training_backend.as_deref().unwrap_or("cpu-oracle") != backend.name() {
+        return Err(error("Requested backend differs from immutable checkpoint backend"));
+    }
     let cursor = validate_checkpoint(&state, info)?;
     let mut stream = release.stream("train", cursor, true)?;
     if target < state.optimizer.step {
@@ -98,7 +103,13 @@ pub fn train(args: &[String]) -> Result<()> {
     println!(
         "{}",
         serde_json::json!({
-            "backend": "rust-cpu-f64-oracle", "checkpoint": path, "release": info,
+            "backend": backend.name(), "checkpoint": path, "release": info,
+            "precision": if backend.name() == "burn-flex-cpu-f32" {
+                "f32 Burn graph + f64 AdamW host state"
+            } else {
+                "f64 CPU scalar oracle"
+            },
+            "gpu_trained": false,
             "steps": state.optimizer.step, "steps_executed": state.optimizer.step - first_step,
             "cursor": state.native_cursor,
         })
@@ -138,7 +149,10 @@ pub fn evaluate(args: &[String]) -> Result<()> {
         "{}",
         serde_json::json!({
             "release": release.info(), "split": split, "loss": total / supervised as f64,
-            "evaluated_blocks": blocks, "supervised_tokens": supervised, "steps": state.optimizer.step,
+            "evaluated_blocks": blocks, "supervised_tokens": supervised,
+            "steps": state.optimizer.step,
+            "training_backend": state.training_backend.as_deref().unwrap_or("cpu-oracle"),
+            "evaluation_backend": "cpu-oracle-f64",
         })
     );
     Ok(())
