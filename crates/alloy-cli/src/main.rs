@@ -508,7 +508,7 @@ fn run() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&result)?);
             Ok(())
         },
-        "burn-tars-parity" => run_burn_tars_parity(&args)
+        "burn-tars-parity" => run_burn_tars_parity(&args),
         "tars-parity" => run_tars_parity(&args),
         "packed-inspect" => run_packed_inspect(&args),
         "train-packed" => run_packed_train(&args),
