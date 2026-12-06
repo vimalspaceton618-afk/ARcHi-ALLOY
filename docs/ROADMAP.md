@@ -43,6 +43,18 @@
 - NVIDIA and AMD single-accelerator training with BF16 compute + FP32-sensitive accumulation.
 - Block progression if BF16/FP32 numerical loss is unstable or inference/training mask semantics differ.
 
+## v0.7: Burn Flex CPU training and restart — IMPLEMENTED
+
+- Tiny TARS f32 Burn tensor gradients drive audited f64 host AdamW
+  with sparse expert presence, checked against the f64 source oracle
+  before each update.
+- Native governed ADA Parquet streaming and exact optimizer/cursor
+  continuation are integrated with backend-bound version-4 checkpoints.
+- CI demonstrates uninterrupted versus resumed identical checkpoints,
+  held-out evaluation, and fail-closed backend switching.
+- GPU kernels, BF16, production-scale vocabulary, native Burn tensor
+  optimizer state and distributed training remain unimplemented.
+
 ## Stage 2: distributed runtime — NOT IMPLEMENTED
 - Rust collective abstraction with tested NCCL and RCCL bindings, no mixed-vendor all-to-all claims.
 - Deterministic process-group construction, all-gather, reduce-scatter, all-reduce, all-to-all, expert zero-token cases.

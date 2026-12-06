@@ -18,11 +18,25 @@ pub struct TrainingState {
     pub export_manifest_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_cursor: Option<crate::native_packed::Cursor>,
+    /// Explicit identity for opt-in Burn Flex f32 gradient training. Omitted
+    /// in legacy v1-v3 CPU checkpoints for backward compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub training_backend: Option<String>,
 }
 impl TrainingState {
     pub fn validate(&self) -> Result<()> {
         self.model.validate()?;
         self.optimizer.validate(self.model.weights.len())?;
+        if let Some(backend) = self.training_backend.as_deref() {
+            if backend != "burn-flex-cpu-f32"
+                || self.native_cursor.is_none()
+                || self.release_manifest_sha256.is_none()
+            {
+                return Err(error(
+                    "Unsupported or incomplete checkpoint backend identity",
+                ));
+            }
+        }
         if self.processed_sequences != self.optimizer.step {
             return Err(error("Training cursor and optimizer step disagree"));
         }
@@ -66,7 +80,9 @@ pub fn save(path: &Path, state: &TrainingState) -> Result<()> {
     state.validate()?;
     let serialized = serde_json::to_vec(state)?;
     let envelope = Envelope {
-        format: if state.native_cursor.is_some() {
+        format: if state.training_backend.as_deref() == Some("burn-flex-cpu-f32") {
+            "alloy-cpu-checkpoint-v4".to_owned()
+        } else if state.native_cursor.is_some() {
             "alloy-cpu-checkpoint-v3".to_owned()
         } else if state.export_manifest_sha256.is_some() {
             "alloy-cpu-checkpoint-v2".to_owned()
@@ -116,7 +132,10 @@ pub fn load(path: &Path) -> Result<TrainingState> {
     let envelope: Envelope = serde_json::from_slice(&fs::read(path)?)?;
     if !matches!(
         envelope.format.as_str(),
-        "alloy-cpu-checkpoint-v1" | "alloy-cpu-checkpoint-v2" | "alloy-cpu-checkpoint-v3"
+        "alloy-cpu-checkpoint-v1"
+            | "alloy-cpu-checkpoint-v2"
+            | "alloy-cpu-checkpoint-v3"
+            | "alloy-cpu-checkpoint-v4"
     ) {
         return Err(error("Unsupported checkpoint schema"));
     }
@@ -126,8 +145,17 @@ pub fn load(path: &Path) -> Result<TrainingState> {
     }
     let state: TrainingState = serde_json::from_str(&envelope.payload_json)?;
     state.validate()?;
-    if (envelope.format == "alloy-cpu-checkpoint-v3") != state.native_cursor.is_some() {
-        return Err(error("Unexpected native ADA cursor for checkpoint schema"));
+    if (envelope.format == "alloy-cpu-checkpoint-v3")
+        != (state.native_cursor.is_some() && state.training_backend.is_none())
+    {
+        return Err(error(
+            "Unexpected native ADA cursor/backend for checkpoint schema",
+        ));
+    }
+    if (envelope.format == "alloy-cpu-checkpoint-v4")
+        != (state.training_backend.as_deref() == Some("burn-flex-cpu-f32"))
+    {
+        return Err(error("Burn Flex checkpoint requires version-4 envelope"));
     }
     if envelope.format == "alloy-cpu-checkpoint-v2"
         && (state.tokenizer_sha256.is_none() || state.export_manifest_sha256.is_none())
@@ -169,6 +197,7 @@ mod tests {
             tokenizer_sha256: None,
             export_manifest_sha256: None,
             native_cursor: None,
+            training_backend: None,
         })
         .unwrap();
         let obj = payload.as_object_mut().unwrap();
@@ -223,6 +252,7 @@ mod tests {
             tokenizer_sha256: Some("b".repeat(64)),
             export_manifest_sha256: Some("c".repeat(64)),
             native_cursor: None,
+            training_backend: None,
         };
         let path = std::env::temp_dir().join(format!(
             "alloy-v2-{}.json",
@@ -264,6 +294,7 @@ mod tests {
             tokenizer_sha256: None,
             export_manifest_sha256: None,
             native_cursor: None,
+            training_backend: None,
         };
         let path = std::env::temp_dir().join(format!(
             "alloy-checkpoint-{}.json",

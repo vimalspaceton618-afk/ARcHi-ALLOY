@@ -117,7 +117,7 @@ checksum = "c880a97d28a3681c0267bd29cff89621202715b065127cd445fa0f0fe0aa2880"
 
 [[package]]
 name = "alloy-backend"
-version = "0.5.0-alpha.1"
+version = "0.7.0-alpha.1"
 dependencies = [
  "alloy-core",
  "burn",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "alloy-cli"
-version = "0.5.0-alpha.1"
+version = "0.7.0-alpha.1"
 dependencies = [
  "alloy-backend",
  "alloy-core",
@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "alloy-core"
-version = "0.5.0-alpha.1"
+version = "0.7.0-alpha.1"
 dependencies = [
  "arrow-array",
  "arrow-schema",

@@ -2,7 +2,7 @@
 
 **Adaptive Learning, Orchestration & Yield Engine.** A Rust-first, correctness-led training runtime for [ARcHi's ADA and TARS research](https://github.com/vimalspaceton618-afk/ADA).
 
-> **Current status: v0.5.0-alpha.1 experimental backend-contract implementation, not a 131B GPU training stack.**
+> **Current status: v0.7.0-alpha.1 parity-gated experimental Burn Flex CPU training implementation, not a 131B GPU training stack.**
 >
 > This repository contains a real, self-contained *tiny* causal language model: multi-head causal self-attention, learned position/token embeddings, RMSNorm, top-k SwiGLU experts, weighted routing, tied output embeddings, reverse-mode autodiff, next-token cross-entropy, gradient clipping, AdamW, training/evaluation, dataset checksums, topology validation and checkpoint/restart. It is deliberately tiny and FP64 on CPU to provide an independent correctness reference for a future accelerated implementation. A pinned small Python TARS configuration now has a forward/backward numerical comparison; full-source and GPU parity are not proven.
 
@@ -41,6 +41,40 @@ precision/device behavior need additional reference matrices and tests.
 The runtime has a native bounded Parquet reader and opt-in Burn Flex CPU probe,
 but no full Burn TARS training model, actual CUDA/ROCm training, collectives,
 or 131B instantiation.
+
+## v0.7: governed Burn Flex CPU training and recoverable checkpoints
+
+A real, opt-in tiny TARS training path is now available on Burn Flex CPU.
+The neural forward/backward graph runs in f32 using Burn; its gradients
+feed the audited ALLOY f64 host AdamW optimizer. Before each optimizer
+update, the training coordinator independently checks the Burn language
+loss, router auxiliary loss, expert activity and gradient agreement with
+the f64 TARS oracle. This deliberately slow CPU path is not a GPU trainer.
+
+The native Parquet trainer supports --backend burn-flex when compiled
+with --features burn-flex. It preserves original ADA release token IDs,
+loss masks, source/tokenizer SHA pins, exact row-group cursor, optimizer
+moments and a version-4 backend-bound checkpoint. Resuming the same
+backend produces the same bytes as uninterrupted training. Attempted
+Burn-to-CPU or CPU-to-Burn checkpoint changes are rejected.
+
+~~~sh
+cargo run --locked -p alloy-cli --features burn-flex -- train-native-packed \
+  --release-dir /private/ada-release --pin ADA_RELEASE_SHA64 \
+  --status /private/ada-governance.json --backend burn-flex \
+  --steps 4 --out /private/alloy-burn-experiment
+
+cargo run --locked -p alloy-cli --features burn-flex -- train-native-packed \
+  --release-dir /private/ada-release --pin ADA_RELEASE_SHA64 \
+  --status /private/ada-governance.json --backend burn-flex \
+  --steps 8 --out /private/alloy-burn-experiment \
+  --resume /private/alloy-burn-experiment/checkpoint.json
+~~~
+
+The model and vocabulary remain bounded by the tiny CPU reference.
+The optimizer state remains on the host in f64. BF16, native Burn tensor
+optimizer updates, CUDA, ROCm, distributed TP/PP/EP/DP and 131B-scale
+training are NOT implemented.
 
 ## v0.6 experimental full tiny TARS Burn graph
 

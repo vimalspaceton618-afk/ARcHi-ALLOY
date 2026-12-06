@@ -17,6 +17,7 @@ pub fn initialize(corpus: &Corpus, model: CpuModel, lr: f64) -> Result<TrainingS
         tokenizer_sha256: corpus.tokenizer_sha256.clone(),
         export_manifest_sha256: corpus.export_manifest_sha256.clone(),
         native_cursor: None,
+        training_backend: None,
     })
 }
 pub fn verify_source(state: &TrainingState, corpus: &Corpus) -> Result<()> {
