@@ -58,3 +58,11 @@ CUDA/ROCm, BF16 and distributed training remain unsupported and must fail
 closed. The coordinator retains data governance and cursor ownership and
 may advance only after a backend optimizer step completes. Run the default
 CPU, pinned Python TARS parity and opt-in Burn Flex CI jobs before merging.
+
+## v0.6 Burn TARS feature
+
+The optional burn_tars.rs graph reproduces tiny TARS attention/MoE using
+Burn f32 tensor autodiff for scientific reference. Run its Rust and pinned
+Python parity fixtures. Do not advertise it as a Burn training backend:
+optimizer integration, tie-policy equivalence, BF16, CUDA, ROCm and distributed
+recovery remain separate validation gates.
