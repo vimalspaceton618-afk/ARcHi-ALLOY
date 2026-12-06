@@ -422,6 +422,112 @@ pub fn parity(
     })
 }
 
+/// Quantitative first-step validation against the *pinned actual Python TARS*
+/// trace producer. Exact zero-logit ties are deliberately not claimed here:
+/// PyTorch topk has independent tie ordering, so that case is left to the
+/// existing source-faithful f64 oracle and a future device tie-policy test.
+#[derive(Debug, Clone, Serialize)]
+pub struct PythonBurnParity {
+    pub checked_cases: usize,
+    pub skipped_tie_cases: usize,
+    pub max_language_loss_abs: f64,
+    pub max_router_aux_loss_abs: f64,
+    pub max_total_loss_abs: f64,
+    pub max_gradient_abs: f64,
+    pub max_gradient_relative_l2: f64,
+    pub all_expert_presence_match: bool,
+    pub passed: bool,
+    pub device: &'static str,
+    pub training_backend_enabled: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct PythonTraceCase {
+    name: String,
+    config: ModelConfig,
+    weights: Vec<f64>,
+    steps: Vec<PythonStep>,
+}
+
+#[derive(serde::Deserialize)]
+struct PythonStep {
+    input: Vec<usize>,
+    target: Vec<usize>,
+    mask: Vec<bool>,
+    language_loss: f64,
+    router_aux_loss: f64,
+    total_loss: f64,
+    gradients: Vec<f64>,
+    present: Vec<bool>,
+}
+
+pub fn check_python_fixture(fixture: serde_json::Value) -> Result<PythonBurnParity> {
+    if fixture["reference"] != "Python TARS tars.neural.TarsSparseTransformer" {
+        return Err(error("Unrecognized Python TARS reference source"));
+    }
+    let cases: Vec<PythonTraceCase> = serde_json::from_value(fixture["cases"].clone())?;
+    let mut report = PythonBurnParity {
+        checked_cases: 0,
+        skipped_tie_cases: 0,
+        max_language_loss_abs: 0.0,
+        max_router_aux_loss_abs: 0.0,
+        max_total_loss_abs: 0.0,
+        max_gradient_abs: 0.0,
+        max_gradient_relative_l2: 0.0,
+        all_expert_presence_match: true,
+        passed: false,
+        device: "burn-flex-cpu-f32",
+        training_backend_enabled: false,
+    };
+    for case in cases {
+        if case.name.contains("boundary_tie") {
+            report.skipped_tie_cases += 1;
+            continue;
+        }
+        let step = case.steps.first().ok_or_else(|| error("Empty source parity trace"))?;
+        let model = CpuModel {
+            config: case.config,
+            weights: case.weights,
+        };
+        let result = forward_backward(&model, &step.input, &step.target, &step.mask)
+            .map_err(|e| error(format!("Python parity {}: {e}", case.name)))?;
+        if result.gradients.len() != step.gradients.len()
+            || result.present.len() != step.present.len()
+        {
+            return Err(error(format!("Python parity {} mismatched gradient dimensions", case.name)));
+        }
+        let mut error_squared = 0.0;
+        let mut reference_squared = 0.0;
+        for (&actual, &expected) in result.gradients.iter().zip(&step.gradients) {
+            let diff = (actual - expected).abs();
+            if !diff.is_finite() {
+                return Err(error("Burn/Python parity produced a non-finite gradient delta"));
+            }
+            report.max_gradient_abs = report.max_gradient_abs.max(diff);
+            error_squared += diff * diff;
+            reference_squared += expected * expected;
+        }
+        let relative = (error_squared / reference_squared.max(1e-30)).sqrt();
+        report.max_gradient_relative_l2 = report.max_gradient_relative_l2.max(relative);
+        report.max_language_loss_abs = report.max_language_loss_abs
+            .max((result.language_loss - step.language_loss).abs());
+        report.max_router_aux_loss_abs = report.max_router_aux_loss_abs
+            .max((result.router_aux_loss - step.router_aux_loss).abs());
+        report.max_total_loss_abs = report.max_total_loss_abs
+            .max((result.total_loss - step.total_loss).abs());
+        report.all_expert_presence_match &= result.present == step.present;
+        report.checked_cases += 1;
+    }
+    report.passed = report.checked_cases >= 3
+        && report.max_language_loss_abs <= 3e-3
+        && report.max_router_aux_loss_abs <= 3e-3
+        && report.max_total_loss_abs <= 3e-3
+        && report.max_gradient_abs <= 3e-3
+        && report.max_gradient_relative_l2 <= 2e-2
+        && report.all_expert_presence_match;
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
