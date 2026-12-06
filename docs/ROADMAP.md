@@ -29,12 +29,15 @@
 - Tiny FP64 Rust model trains with masked cross-entropy; production 32768-vocab data is intentionally rejected.
 - End-to-end fixture CI required to mark this stage verified.
 
-## Stage 1: native reader and single-device backend
-- The native packed reader streams governed ADA v0.4 Parquet shards, preserving
+## Stage 1: native reader and single-device backend (partly implemented)
+- **Implemented:** The native packed reader streams governed ADA v0.4 Parquet shards, preserving
   token IDs, packed loss masks and shard/row-group/row/epoch restart state.
 - See [accelerator evidence gates](ACCELERATOR.md) for the proposed backend
   boundary. Implementation begins with an opt-in CPU parity adapter.
-- Introduce version-pinned Burn/CubeCL modules under a separate feature-gated crate.
+- **Implemented as a small probe:** a version-pinned Burn 0.22.1 Flex CPU
+  tensor-autodiff check and an explicit fail-closed backend contract.
+- **Not implemented:** the full TARS neural model on Burn/CubeCL,
+  any NVIDIA/AMD GPU training or device-specific performance validation.
 - Reproduce Python TARS's exact token IDs, learned positional embedding, RMSNorm epsilon, dropout, routing normalization, auxiliary loss, weight initialization, loss masking and optimizer update.
 - Publish logits/gradients/1-step optimizer checkpoints alongside parameter-diff tolerance metrics.
 - NVIDIA and AMD single-accelerator training with BF16 compute + FP32-sensitive accumulation.

@@ -9,7 +9,12 @@ rust-version.workspace = true
 name = "alloy"
 path = "src/main.rs"
 
+[features]
+default = []
+burn-flex = ["alloy-backend/burn-flex"]
+
 [dependencies]
+alloy-backend = { path = "../alloy-backend" }
 alloy-core = { path = "../alloy-core" }
 serde_json.workspace = true
 serde.workspace = true

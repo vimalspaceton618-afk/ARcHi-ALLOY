@@ -49,3 +49,12 @@ Python TARS `neural.py` source and compares loss, gradients and the AdamW step
 with the Rust CPU model. One small configuration passing is not a proof of
 universal source equivalence. Keep all future Cuda/ROCm kernels behind the same
 parity checks, and preserve the original BPE IDs and masks.
+
+## v0.5 backend rules
+
+Only cpu-oracle is a verified TARS training backend. Burn Flex is an opt-in
+CPU tensor-autodiff probe; it must never be advertised as TARS training.
+CUDA/ROCm, BF16 and distributed training remain unsupported and must fail
+closed. The coordinator retains data governance and cursor ownership and
+may advance only after a backend optimizer step completes. Run the default
+CPU, pinned Python TARS parity and opt-in Burn Flex CI jobs before merging.

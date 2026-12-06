@@ -8,6 +8,28 @@ accelerator extension should live in a separate repository and consume a
 versioned public contract. The public parity and ingestion tests must run with
 synthetic inputs and open dependencies.
 
+## v0.5 implemented interface
+
+The public `alloy-backend` crate provides a `TrainBackend` trait and
+single-step `CpuOracle` training adapter. Its tests compare objective,
+model weights, optimizer moments and per-parameter activity. The native
+Parquet coordinator owns governance and cursor progression, which only
+occurs after a successful backend update.
+
+An opt-in `burn-flex` feature pins Burn 0.22.1 and checks a small
+f32 CPU autodiff graph against ALLOY's independent f64 tape. This is
+**a tensor/autodiff probe only**, not a TARS model implementation. The
+explicit capability inventory reports:
+- CPU oracle: TARS training enabled
+- Burn Flex: CPU probe only
+- NVIDIA CUDA: no verified implementation
+- AMD ROCm: no verified implementation
+
+The next milestone must port the actual attention and MoE model to Burn
+Flex and verify logits, loss, gradient presence and numerical parity
+against pinned Python and Rust fixtures. Only then should CUDA/ROCm
+feature-gated kernels be introduced and hardware-tested independently.
+
 ## Proposed boundary
 
 - A device-independent training request carries model configuration, named

@@ -39,8 +39,10 @@ jobs:
           components: rustfmt, clippy
       - name: Check toolchain
         run: rustc --version && cargo --version
-      - name: Enforce committed rustfmt formatting
-        run: cargo fmt --all -- --check
+      - name: Enforce committed rustfmt and locked dependency graph
+        run: |
+          cargo fmt --all -- --check
+          cargo metadata --locked --format-version 1 --no-deps >/dev/null
       - name: Compile workspace and Rust tests
         run: cargo test --locked --workspace --all-targets --verbose
       - name: Lint Rust
@@ -135,6 +137,26 @@ jobs:
             echo "ERROR: tampered native Parquet split was accepted"
             exit 1
           fi
+      - name: Explicit training backend selection is fail closed
+        run: |
+          cargo run --locked --quiet -p alloy-cli -- backend-capabilities > /tmp/alloy-capabilities.json
+          python - <<'PY'
+          import json
+          with open("/tmp/alloy-capabilities.json", encoding="utf-8") as f:
+              capabilities = json.load(f)
+          assert {b["name"] for b in capabilities if b["training"]} == {"cpu-oracle"}
+          assert all(not b["training"] for b in capabilities if b["name"] in {"cuda", "rocm", "burn-flex"})
+          PY
+          for backend in cuda rocm burn-flex auto; do
+            if cargo run --locked --quiet -p alloy-cli -- train-native-packed \
+                --release-dir /tmp/alloy-ada-release --pin "$RELEASE_SHA" \
+                --status /tmp/alloy-governance.json --backend "$backend" \
+                --steps 1 --out "/tmp/alloy-rejected-$backend"; then
+              echo "ERROR: unsupported backend $backend was accepted"
+              exit 1
+            fi
+            test ! -e "/tmp/alloy-rejected-$backend/checkpoint.json"
+          done
       - name: Verify packed resume and quarantine fail closed
         run: |
           cargo run --locked --quiet -p alloy-cli --bin alloy -- train-packed \
@@ -203,3 +225,41 @@ jobs:
             --output /tmp/alloy-tars-reference.json
       - name: Compare CPU objectives, gradients, optimizer state, and disk restart
         run: cargo run --locked --quiet -p alloy-cli --bin alloy -- tars-parity --fixture /tmp/alloy-tars-reference.json
+
+  burn-flex-cpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Initialize SHA-256 Git checkout
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.head_ref || github.ref_name }}
+          clean: false
+      - name: Verify immutable CI source commit
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+          components: rustfmt, clippy
+      - name: Build and test opt-in Burn Flex CPU gradient probe
+        run: cargo test --locked -p alloy-backend --features burn-flex
+      - name: Lint opt-in Burn backend
+        run: cargo clippy --locked -p alloy-backend --all-targets --features burn-flex -- -D warnings
+      - name: Run Burn Flex diagnostics with explicit device selection
+        run: |
+          cargo run --locked --quiet -p alloy-cli --features burn-flex -- burn-flex-probe \
+            > /tmp/alloy-burn-probe.json
+          python - <<'PY'
+          import json
+          with open("/tmp/alloy-burn-probe.json", encoding="utf-8") as f:
+              p = json.load(f)
+          assert p["device"] == "cpu" and p["autodiff"] is True
+          assert p["gradient_max_absolute_error"] <= 1e-5
+          assert p["tensor_training_ready"] is True
+          assert p["tars_training_ready"] is False
+          PY
