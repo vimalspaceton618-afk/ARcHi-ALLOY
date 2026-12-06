@@ -39,26 +39,19 @@ jobs:
           components: rustfmt, clippy
       - name: Check toolchain
         run: rustc --version && cargo --version
-      - name: Format Rust locally in ephemeral CI checkout
-        run: cargo fmt --all
-      - name: Emit reviewed rustfmt sources for committing exact formatting
-        run: |
-          for source in $(git ls-files '*.rs'); do
-            echo "ALLOY_FORMAT_FILE:${source}:$(base64 -w0 "$source")"
-          done
+      - name: Enforce committed rustfmt formatting
+        run: cargo fmt --all -- --check
       - name: Compile workspace and Rust tests
-        run: cargo test --workspace --all-targets --verbose
-      - name: Emit resolver lock for exact dependency pinning
-        run: echo "ALLOY_LOCK_BASE64=$(base64 -w0 Cargo.lock)"
+        run: cargo test --locked --workspace --all-targets --verbose
       - name: Lint Rust
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: End-to-end tiny MoE CPU training
         run: |
-          cargo run --quiet -p alloy-cli --bin alloy -- demo --steps 2 --out /tmp/alloy-demo
-          cargo run --quiet -p alloy-cli --bin alloy -- inspect --checkpoint /tmp/alloy-demo/checkpoint.json
-          cargo run --quiet -p alloy-cli --bin alloy -- eval --checkpoint /tmp/alloy-demo/checkpoint.json --demo
-          cargo run --quiet -p alloy-cli --bin alloy -- demo --steps 3 --out /tmp/alloy-demo --resume /tmp/alloy-demo/checkpoint.json
-          cargo run --quiet -p alloy-cli --bin alloy -- plan --gpus 256 --tp 2 --pp 8 --dp 16 --ep 8
+          cargo run --locked --quiet -p alloy-cli --bin alloy -- demo --steps 2 --out /tmp/alloy-demo
+          cargo run --locked --quiet -p alloy-cli --bin alloy -- inspect --checkpoint /tmp/alloy-demo/checkpoint.json
+          cargo run --locked --quiet -p alloy-cli --bin alloy -- eval --checkpoint /tmp/alloy-demo/checkpoint.json --demo
+          cargo run --locked --quiet -p alloy-cli --bin alloy -- demo --steps 3 --out /tmp/alloy-demo --resume /tmp/alloy-demo/checkpoint.json
+          cargo run --locked --quiet -p alloy-cli --bin alloy -- plan --gpus 256 --tp 2 --pp 8 --dp 16 --ep 8
       - name: Set up pinned Python for ADA-Datasets producer
         uses: actions/setup-python@v5
         with:
@@ -88,18 +81,18 @@ jobs:
           echo "EXPORT_SHA=$EXPORT_SHA" >> "$GITHUB_ENV"
       - name: Rust native packed-token BPE + masked-loss integration
         run: |
-          cargo run --quiet -p alloy-cli --bin alloy -- packed-inspect \
+          cargo run --locked --quiet -p alloy-cli --bin alloy -- packed-inspect \
             --export /tmp/alloy-packed --pin "$RELEASE_SHA" \
             --export-sha "$EXPORT_SHA" --status /tmp/alloy-governance.json
-          cargo run --quiet -p alloy-cli --bin alloy -- train-packed \
+          cargo run --locked --quiet -p alloy-cli --bin alloy -- train-packed \
             --export /tmp/alloy-packed --pin "$RELEASE_SHA" \
             --export-sha "$EXPORT_SHA" --status /tmp/alloy-governance.json \
             --steps 1 --out /tmp/alloy-packed-training
-          cargo run --quiet -p alloy-cli --bin alloy -- eval-packed \
+          cargo run --locked --quiet -p alloy-cli --bin alloy -- eval-packed \
             --checkpoint /tmp/alloy-packed-training/checkpoint.json \
             --export /tmp/alloy-packed --pin "$RELEASE_SHA" \
             --export-sha "$EXPORT_SHA" --status /tmp/alloy-governance.json --split validation
-          if cargo run --quiet -p alloy-cli --bin alloy -- packed-inspect \
+          if cargo run --locked --quiet -p alloy-cli --bin alloy -- packed-inspect \
               --export /tmp/alloy-packed --pin "$RELEASE_SHA" \
               --export-sha "$(printf '%064d' 0)" --status /tmp/alloy-governance.json; then
             echo "ERROR: corrupted export pin accepted"
@@ -107,7 +100,7 @@ jobs:
           fi
       - name: Verify packed resume and quarantine fail closed
         run: |
-          cargo run --quiet -p alloy-cli --bin alloy -- train-packed \
+          cargo run --locked --quiet -p alloy-cli --bin alloy -- train-packed \
             --export /tmp/alloy-packed --pin "$RELEASE_SHA" \
             --export-sha "$EXPORT_SHA" --status /tmp/alloy-governance.json \
             --steps 2 --out /tmp/alloy-packed-training \
@@ -115,7 +108,7 @@ jobs:
           TOMB_SHA=$(printf 'original-synthetic-withdrawal-request' | sha256sum | cut -d ' ' -f 1)
           python -m ada_datasets.cli governance --status /tmp/alloy-governance.json \
             quarantine --release-sha256 "$RELEASE_SHA" --tombstone-sha256 "$TOMB_SHA"
-          if cargo run --quiet -p alloy-cli --bin alloy -- packed-inspect \
+          if cargo run --locked --quiet -p alloy-cli --bin alloy -- packed-inspect \
               --export /tmp/alloy-packed --pin "$RELEASE_SHA" \
               --export-sha "$EXPORT_SHA" --status /tmp/alloy-governance.json; then
             echo "ERROR: quarantined release was accepted"
@@ -123,7 +116,7 @@ jobs:
           fi
       - name: Fail-closed impossible cluster layout
         run: |
-          if cargo run --quiet -p alloy-cli --bin alloy -- plan --gpus 256 --tp 2 --pp 8 --dp 16 --ep 7; then
+          if cargo run --locked --quiet -p alloy-cli --bin alloy -- plan --gpus 256 --tp 2 --pp 8 --dp 16 --ep 7; then
             echo "ERROR: invalid expert topology unexpectedly accepted"
             exit 1
           fi
@@ -164,4 +157,4 @@ jobs:
             --tars-root /tmp/alloy-pinned-tars \
             --output /tmp/alloy-tars-reference.json
       - name: Fail on Python TARS versus Rust objective or gradient mismatch
-        run: cargo run --quiet -p alloy-cli --bin alloy -- tars-parity --fixture /tmp/alloy-tars-reference.json
+        run: cargo run --locked --quiet -p alloy-cli --bin alloy -- tars-parity --fixture /tmp/alloy-tars-reference.json
