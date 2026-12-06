@@ -15,7 +15,7 @@ pub fn check() -> Result<BurnProbeResult> {
         .ok_or_else(|| error("Burn Flex did not return gradients"))?;
     let actual = dx
         .to_data()
-        .to_vec::<f32>()
+        .try_to_vec::<f32>()
         .map_err(|e| error(format!("Burn Flex gradient extraction failed: {e}")))?;
     if actual.len() != 2 {
         return Err(error("Burn Flex output shape changed"));
