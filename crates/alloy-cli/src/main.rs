@@ -245,6 +245,74 @@ fn run_packed_eval(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+
+/// Compare ALLOY's gradient semantics with a fixture produced by the actual
+/// pinned Python TARS implementation. Independent reference, no GPU required.
+fn run_tars_parity(args: &[String]) -> Result<()> {
+    let fixture_path = PathBuf::from(needed(args, "--fixture")?);
+    if fixture_path.is_symlink() {
+        return Err(error("Parity fixture must not be a symbolic link"));
+    }
+    let fixture: serde_json::Value = serde_json::from_slice(&fs::read(fixture_path)?)?;
+    if fixture["reference"] != "Python TARS tars.neural.TarsSparseTransformer" {
+        return Err(error("Unrecognized neural reference fixture"));
+    }
+    let config: ModelConfig = serde_json::from_value(fixture["config"].clone())?;
+    let weights: Vec<f64> = serde_json::from_value(fixture["weights"].clone())?;
+    let expected_gradients: Vec<f64> = serde_json::from_value(fixture["gradients"].clone())?;
+    let tokens: Vec<usize> = serde_json::from_value(fixture["input"].clone())?;
+    let targets: Vec<usize> = serde_json::from_value(fixture["target"].clone())?;
+    let mask: Vec<bool> = serde_json::from_value(fixture["mask"].clone())?;
+    let model = CpuModel { config, weights };
+    model.validate()?;
+    if expected_gradients.len() != model.weights.len() {
+        return Err(error("Python fixture gradient count differs from Rust model"));
+    }
+    let (language, auxiliary, total) = model.loss_components_masked(&tokens, &targets, &mask)?;
+    let (objective, actual_gradients) = model.loss_and_grad_masked(&tokens, &targets, &mask)?;
+    let get = |name: &str| -> Result<f64> {
+        fixture[name].as_f64().ok_or_else(|| error(format!("Missing {name}")))
+    };
+    let reference_lm = get("language_loss")?;
+    let reference_aux = get("router_aux_loss")?;
+    let reference_total = get("total_loss")?;
+    let mut diff_sq = 0.0;
+    let mut ref_sq = 0.0;
+    let mut max_abs = 0.0f64;
+    for (&actual, &expected) in actual_gradients.iter().zip(expected_gradients.iter()) {
+        let diff = actual - expected;
+        diff_sq += diff * diff;
+        ref_sq += expected * expected;
+        max_abs = max_abs.max(diff.abs());
+    }
+    let relative_l2 = (diff_sq / ref_sq.max(1e-30)).sqrt();
+    let pass = (language - reference_lm).abs() <= 1e-4
+        && (auxiliary - reference_aux).abs() <= 1e-4
+        && (total - reference_total).abs() <= 1e-4
+        && (objective - reference_total).abs() <= 1e-4
+        && relative_l2 <= 5e-3
+        && max_abs <= 5e-4;
+    println!("{}", serde_json::json!({
+        "reference":fixture["reference"],
+        "parameters":model.weights.len(),
+        "language_loss":language,
+        "reference_language_loss":reference_lm,
+        "auxiliary_loss":auxiliary,
+        "reference_auxiliary_loss":reference_aux,
+        "total_loss":objective,
+        "reference_total_loss":reference_total,
+        "gradient_relative_l2":relative_l2,
+        "gradient_max_absolute_error":max_abs,
+        "passed":pass,
+        "backend":"rust-cpu-f64-oracle",
+        "precision_note":"Python TARS RMSNorm explicitly accumulates variance in FP32"
+    }));
+    if !pass {
+        return Err(error("Python TARS / Rust training-objective numerical parity failed"));
+    }
+    Ok(())
+}
+
 fn usage() {
     println!(r#"ARcHi ALLOY-RS v0.3-gate0 — correctness-first Rust training runtime
 Commands:
@@ -254,6 +322,7 @@ Commands:
   alloy eval --checkpoint FILE --export PRIVATE_DIR --pin SHA64 [--split validation|test]
   alloy inspect --checkpoint FILE
   alloy plan [--gpus 256 --tp 2 --pp 8 --dp 16 --ep 8]
+  alloy tars-parity --fixture PINNED_PYTHON_TARS_JSON
   alloy packed-inspect --export DIR --pin ADA_SHA --export-sha EXPORT_SHA --status REGISTRY [--split train|validation|test]
   alloy train-packed --export DIR --pin ADA_SHA --export-sha EXPORT_SHA --status REGISTRY [--steps 1] [--out DIR] [--resume FILE]
   alloy eval-packed --checkpoint FILE --export DIR --pin ADA_SHA --export-sha EXPORT_SHA --status REGISTRY [--split validation|test]
@@ -287,6 +356,7 @@ fn run() -> Result<()> {
             Ok(())
         },
         "plan" => run_plan(&args),
+        "tars-parity" => run_tars_parity(&args),
         "packed-inspect" => run_packed_inspect(&args),
         "train-packed" => run_packed_train(&args),
         "eval-packed" => run_packed_eval(&args),
