@@ -24,25 +24,34 @@ jobs:
           # Fetch the actual branch ref: direct SHA fetch can lag after GitHub API writes.
           ref: ${{ github.head_ref || github.ref_name }}
           clean: false
+      - name: Verify GitHub event commit identity
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD" || {
+            echo "Checked-out branch advanced past this CI event; fail closed"
+            exit 1
+          }
       - name: Use stable Rust
         uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: "1.100.0"
           components: rustfmt, clippy
       - name: Check toolchain
         run: rustc --version && cargo --version
-      - name: Format Rust locally in ephemeral CI checkout
-        run: cargo fmt --all
+      - name: Enforce committed rustfmt formatting
+        run: cargo fmt --all -- --check
       - name: Compile workspace and Rust tests
-        run: cargo test --workspace --all-targets --verbose
+        run: cargo test --locked --workspace --all-targets --verbose
       - name: Lint Rust
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: End-to-end tiny MoE CPU training
         run: |
-          cargo run --quiet -p alloy-cli --bin alloy -- demo --steps 2 --out /tmp/alloy-demo
-          cargo run --quiet -p alloy-cli --bin alloy -- inspect --checkpoint /tmp/alloy-demo/checkpoint.json
-          cargo run --quiet -p alloy-cli --bin alloy -- eval --checkpoint /tmp/alloy-demo/checkpoint.json --demo
-          cargo run --quiet -p alloy-cli --bin alloy -- demo --steps 3 --out /tmp/alloy-demo --resume /tmp/alloy-demo/checkpoint.json
-          cargo run --quiet -p alloy-cli --bin alloy -- plan --gpus 256 --tp 2 --pp 8 --dp 16 --ep 8
+          cargo run --locked --quiet -p alloy-cli --bin alloy -- demo --steps 2 --out /tmp/alloy-demo
+          cargo run --locked --quiet -p alloy-cli --bin alloy -- inspect --checkpoint /tmp/alloy-demo/checkpoint.json
+          cargo run --locked --quiet -p alloy-cli --bin alloy -- eval --checkpoint /tmp/alloy-demo/checkpoint.json --demo
+          cargo run --locked --quiet -p alloy-cli --bin alloy -- demo --steps 3 --out /tmp/alloy-demo --resume /tmp/alloy-demo/checkpoint.json
+          cargo run --locked --quiet -p alloy-cli --bin alloy -- plan --gpus 256 --tp 2 --pp 8 --dp 16 --ep 8
       - name: Set up pinned Python for ADA-Datasets producer
         uses: actions/setup-python@v5
         with:
@@ -72,18 +81,18 @@ jobs:
           echo "EXPORT_SHA=$EXPORT_SHA" >> "$GITHUB_ENV"
       - name: Rust native packed-token BPE + masked-loss integration
         run: |
-          cargo run --quiet -p alloy-cli --bin alloy -- packed-inspect \
+          cargo run --locked --quiet -p alloy-cli --bin alloy -- packed-inspect \
             --export /tmp/alloy-packed --pin "$RELEASE_SHA" \
             --export-sha "$EXPORT_SHA" --status /tmp/alloy-governance.json
-          cargo run --quiet -p alloy-cli --bin alloy -- train-packed \
+          cargo run --locked --quiet -p alloy-cli --bin alloy -- train-packed \
             --export /tmp/alloy-packed --pin "$RELEASE_SHA" \
             --export-sha "$EXPORT_SHA" --status /tmp/alloy-governance.json \
             --steps 1 --out /tmp/alloy-packed-training
-          cargo run --quiet -p alloy-cli --bin alloy -- eval-packed \
+          cargo run --locked --quiet -p alloy-cli --bin alloy -- eval-packed \
             --checkpoint /tmp/alloy-packed-training/checkpoint.json \
             --export /tmp/alloy-packed --pin "$RELEASE_SHA" \
             --export-sha "$EXPORT_SHA" --status /tmp/alloy-governance.json --split validation
-          if cargo run --quiet -p alloy-cli --bin alloy -- packed-inspect \
+          if cargo run --locked --quiet -p alloy-cli --bin alloy -- packed-inspect \
               --export /tmp/alloy-packed --pin "$RELEASE_SHA" \
               --export-sha "$(printf '%064d' 0)" --status /tmp/alloy-governance.json; then
             echo "ERROR: corrupted export pin accepted"
@@ -91,7 +100,7 @@ jobs:
           fi
       - name: Verify packed resume and quarantine fail closed
         run: |
-          cargo run --quiet -p alloy-cli --bin alloy -- train-packed \
+          cargo run --locked --quiet -p alloy-cli --bin alloy -- train-packed \
             --export /tmp/alloy-packed --pin "$RELEASE_SHA" \
             --export-sha "$EXPORT_SHA" --status /tmp/alloy-governance.json \
             --steps 2 --out /tmp/alloy-packed-training \
@@ -99,7 +108,7 @@ jobs:
           TOMB_SHA=$(printf 'original-synthetic-withdrawal-request' | sha256sum | cut -d ' ' -f 1)
           python -m ada_datasets.cli governance --status /tmp/alloy-governance.json \
             quarantine --release-sha256 "$RELEASE_SHA" --tombstone-sha256 "$TOMB_SHA"
-          if cargo run --quiet -p alloy-cli --bin alloy -- packed-inspect \
+          if cargo run --locked --quiet -p alloy-cli --bin alloy -- packed-inspect \
               --export /tmp/alloy-packed --pin "$RELEASE_SHA" \
               --export-sha "$EXPORT_SHA" --status /tmp/alloy-governance.json; then
             echo "ERROR: quarantined release was accepted"
@@ -107,7 +116,45 @@ jobs:
           fi
       - name: Fail-closed impossible cluster layout
         run: |
-          if cargo run --quiet -p alloy-cli --bin alloy -- plan --gpus 256 --tp 2 --pp 8 --dp 16 --ep 7; then
+          if cargo run --locked --quiet -p alloy-cli --bin alloy -- plan --gpus 256 --tp 2 --pp 8 --dp 16 --ep 7; then
             echo "ERROR: invalid expert topology unexpectedly accepted"
             exit 1
           fi
+
+  tars-reference-parity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Initialize Git with SHA-256 object format
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.head_ref || github.ref_name }}
+          clean: false
+      - name: Verify source commit
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pinned CPU-only PyTorch
+        run: python -m pip install "torch==2.6.0" --index-url https://download.pytorch.org/whl/cpu
+      - name: Get pinned TARS reference source only
+        run: |
+          mkdir -p /tmp/alloy-pinned-tars/tars
+          curl --fail --location --retry 3 --silent --show-error \
+            --output /tmp/alloy-pinned-tars/tars/neural.py \
+            https://raw.githubusercontent.com/vimalspaceton618-afk/ADA/b9f5f2fdc04f9cf096c5361b758c6ab2a636f54f/Next-gen-src/Tars/tars/neural.py
+      - name: Generate independent Python TARS loss and gradient fixture
+        run: |
+          python tools/tars_gate0_reference.py \
+            --tars-root /tmp/alloy-pinned-tars \
+            --output /tmp/alloy-tars-reference.json
+      - name: Fail on Python TARS versus Rust objective or gradient mismatch
+        run: cargo run --locked --quiet -p alloy-cli --bin alloy -- tars-parity --fixture /tmp/alloy-tars-reference.json

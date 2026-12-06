@@ -1,5 +1,22 @@
 # ALLOY-RS engineering program — gates, not marketing claims
 
+## Current Gate 0: source-based correctness in progress
+
+- **Implemented:** Python TARS-to-Rust frozen tiny-model loss, gradient and
+  one-step AdamW numerical parity workflow, including raw named weights.
+- **Implemented:** trainable top-1 router through source-style auxiliary loss,
+  deterministic tie-breaking, zero-update skipped experts, per-weight AdamW
+  step accounting and independent finite-difference gradient checks.
+- **Implemented:** supervised-token-weighted forward-only held-out loss,
+  full small split evaluation, explicit checkpoint tokenizer/export identity,
+  disk save/load restart and legacy v1 read compatibility.
+- **Still required to finish Gate 0:** representative source model configurations
+  beyond the tiny fixture; exact initialization equivalence, multi-step
+  optimization and mixed route/tie cases; complete failure-injected checkpoint
+  lifecycle and locked, reproducible CI evidence.
+- **Not in Gate 0:** full 32,768-vocabulary training, accelerated kernels,
+  production-scale data streams, NVIDIA/AMD GPU execution or multi-node MoE.
+
 ## Stage 0: completed only after CI verifies it
 - Cargo workspace, Rust CPU scalar autodiff, causal-attention/top-k SwiGLU forward and backward, reproducible small training and checkpoint handling.
 - SHA256-checked **ADA-Datasets v0.4 document export adapter**, byte-token oracle only.

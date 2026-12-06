@@ -11,6 +11,11 @@ pub struct TrainingState {
     pub processed_sequences: u64,
     pub training_source_sha256: String,
     pub release_manifest_sha256: Option<String>,
+    /// Required on new packed checkpoints; None for legacy CPU byte checkpoints.
+    #[serde(default)]
+    pub tokenizer_sha256: Option<String>,
+    #[serde(default)]
+    pub export_manifest_sha256: Option<String>,
 }
 impl TrainingState {
     pub fn validate(&self) -> Result<()> {
@@ -19,7 +24,26 @@ impl TrainingState {
         if self.processed_sequences != self.optimizer.step {
             return Err(error("Training cursor and optimizer step disagree"));
         }
-        if self.training_source_sha256.len() != 64 { return Err(error("Invalid corpus SHA pin")); }
+        if self.training_source_sha256.len() != 64 {
+            return Err(error("Invalid corpus SHA pin"));
+        }
+        if self.tokenizer_sha256.is_some() != self.export_manifest_sha256.is_some() {
+            return Err(error(
+                "Tokenizer and packed-export identities must appear together",
+            ));
+        }
+        for sha in [&self.tokenizer_sha256, &self.export_manifest_sha256]
+            .into_iter()
+            .flatten()
+        {
+            if sha.len() != 64
+                || !sha
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            {
+                return Err(error("Invalid checkpoint lineage SHA-256"));
+            }
+        }
         Ok(())
     }
 }
@@ -34,18 +58,32 @@ pub fn save(path: &Path, state: &TrainingState) -> Result<()> {
     state.validate()?;
     let serialized = serde_json::to_vec(state)?;
     let envelope = Envelope {
-        format: "alloy-cpu-checkpoint-v1".to_owned(),
+        format: if state.export_manifest_sha256.is_some() {
+            "alloy-cpu-checkpoint-v2".to_owned()
+        } else {
+            "alloy-cpu-checkpoint-v1".to_owned()
+        },
         payload_sha256: sha256(&serialized),
-        payload_json: String::from_utf8(serialized)?, 
+        payload_json: String::from_utf8(serialized)?,
     };
     let encoded = serde_json::to_vec_pretty(&envelope)?;
-    let parent = path.parent().ok_or_else(|| error("Checkpoint requires a parent directory"))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| error("Checkpoint requires a parent directory"))?;
     fs::create_dir_all(parent)?;
-    let unique = format!("{}.{}.tmp", path.file_name().and_then(|s| s.to_str()).unwrap_or("checkpoint"),
-                         std::process::id());
+    let unique = format!(
+        "{}.{}.tmp",
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("checkpoint"),
+        std::process::id()
+    );
     let temp = parent.join(unique);
     {
-        let mut stream = fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        let mut stream = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
         if let Err(e) = (|| -> std::io::Result<()> {
             stream.write_all(&encoded)?;
             stream.sync_all()?;
@@ -62,9 +100,12 @@ pub fn save(path: &Path, state: &TrainingState) -> Result<()> {
     Ok(())
 }
 pub fn load(path: &Path) -> Result<TrainingState> {
-    if path.is_symlink() { return Err(error("Symlinked checkpoint not allowed")); }
+    if path.is_symlink() {
+        return Err(error("Symlinked checkpoint not allowed"));
+    }
     let envelope: Envelope = serde_json::from_slice(&fs::read(path)?)?;
-    if envelope.format != "alloy-cpu-checkpoint-v1" {
+    if envelope.format != "alloy-cpu-checkpoint-v1" && envelope.format != "alloy-cpu-checkpoint-v2"
+    {
         return Err(error("Unsupported checkpoint schema"));
     }
     let digest = sha256(envelope.payload_json.as_bytes());
@@ -73,6 +114,13 @@ pub fn load(path: &Path) -> Result<TrainingState> {
     }
     let state: TrainingState = serde_json::from_str(&envelope.payload_json)?;
     state.validate()?;
+    if envelope.format == "alloy-cpu-checkpoint-v2"
+        && (state.tokenizer_sha256.is_none() || state.export_manifest_sha256.is_none())
+    {
+        return Err(error(
+            "Version-2 checkpoint is missing packed-release lineage",
+        ));
+    }
     Ok(state)
 }
 
@@ -81,16 +129,131 @@ mod tests {
     use super::*;
     use crate::model::ModelConfig;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn legacy_v1_without_new_identity_fields_is_readable() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let cfg = ModelConfig {
+            vocab_size: 8,
+            context: 2,
+            width: 8,
+            heads: 2,
+            ff_width: 8,
+            layers: 1,
+            experts: 2,
+            top_k: 1,
+        };
+        let model = CpuModel::new(cfg, 23).unwrap();
+        let opt = AdamW::new(model.weights.len(), 0.001).unwrap();
+        let mut payload = serde_json::to_value(TrainingState {
+            model,
+            optimizer: opt,
+            processed_sequences: 0,
+            training_source_sha256: "0".repeat(64),
+            release_manifest_sha256: None,
+            tokenizer_sha256: None,
+            export_manifest_sha256: None,
+        })
+        .unwrap();
+        let obj = payload.as_object_mut().unwrap();
+        obj.remove("tokenizer_sha256");
+        obj.remove("export_manifest_sha256");
+        obj.get_mut("optimizer")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("individual_steps");
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let envelope = Envelope {
+            format: "alloy-cpu-checkpoint-v1".into(),
+            payload_sha256: sha256(&bytes),
+            payload_json: String::from_utf8(bytes).unwrap(),
+        };
+        let path = std::env::temp_dir().join(format!(
+            "alloy-legacy-checkpoint-{}.json",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+        let loaded = load(&path).unwrap();
+        assert!(loaded.optimizer.individual_steps.is_empty());
+        assert_eq!(loaded.tokenizer_sha256, None);
+        assert_eq!(loaded.export_manifest_sha256, None);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn v2_identity_is_restored_and_incomplete_lineage_is_refused() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let cfg = ModelConfig {
+            vocab_size: 8,
+            context: 2,
+            width: 8,
+            heads: 2,
+            ff_width: 8,
+            layers: 1,
+            experts: 2,
+            top_k: 1,
+        };
+        let model = CpuModel::new(cfg, 23).unwrap();
+        let state = TrainingState {
+            optimizer: AdamW::new(model.weights.len(), 0.001).unwrap(),
+            model,
+            processed_sequences: 0,
+            training_source_sha256: "0".repeat(64),
+            release_manifest_sha256: Some("a".repeat(64)),
+            tokenizer_sha256: Some("b".repeat(64)),
+            export_manifest_sha256: Some("c".repeat(64)),
+        };
+        let path = std::env::temp_dir().join(format!(
+            "alloy-v2-{}.json",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        save(&path, &state).unwrap();
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.tokenizer_sha256, state.tokenizer_sha256);
+        assert_eq!(loaded.export_manifest_sha256, state.export_manifest_sha256);
+        let mut damaged = loaded;
+        damaged.export_manifest_sha256 = None;
+        assert!(save(&path, &damaged).is_err());
+        fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn checkpoint_roundtrip_and_corruption_detected() {
-        let cfg = ModelConfig { vocab_size: 8, context: 2, width: 2, heads: 1,
-            ff_width: 3, layers: 1, experts: 2, top_k: 1 };
+        let cfg = ModelConfig {
+            vocab_size: 8,
+            context: 2,
+            width: 2,
+            heads: 1,
+            ff_width: 3,
+            layers: 1,
+            experts: 2,
+            top_k: 1,
+        };
         let model = CpuModel::new(cfg, 123).unwrap();
         let optimizer = AdamW::new(model.weights.len(), 0.001).unwrap();
-        let state = TrainingState { model, optimizer, processed_sequences: 0,
-            training_source_sha256: "0".repeat(64), release_manifest_sha256: None };
-        let path = std::env::temp_dir().join(format!("alloy-checkpoint-{}.json", SystemTime::now()
-            .duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        let state = TrainingState {
+            model,
+            optimizer,
+            processed_sequences: 0,
+            training_source_sha256: "0".repeat(64),
+            release_manifest_sha256: None,
+            tokenizer_sha256: None,
+            export_manifest_sha256: None,
+        };
+        let path = std::env::temp_dir().join(format!(
+            "alloy-checkpoint-{}.json",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         save(&path, &state).unwrap();
         let loaded = load(&path).unwrap();
         assert_eq!(loaded.model.weights, state.model.weights);
