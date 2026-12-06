@@ -102,11 +102,8 @@ impl SourceWeights {
             if !values.iter().all(|v| v.is_finite()) {
                 return Err(error("Float32 cast produced non-finite weight"));
             }
-            let weight = Tensor::<2>::from_data(
-                TensorData::new(values, [rows, cols]),
-                device,
-            )
-            .require_grad();
+            let weight = Tensor::<2>::from_data(TensorData::new(values, [rows, cols]), device)
+                .require_grad();
             tensors.push(weight);
             lengths.push(count);
             *cursor = end;
@@ -115,8 +112,13 @@ impl SourceWeights {
         macro_rules! p {
             ($rows:expr, $cols:expr) => {
                 parameter(
-                    model, device, &mut cursor, &mut tensors,
-                    &mut lengths, $rows, $cols,
+                    model,
+                    device,
+                    &mut cursor,
+                    &mut tensors,
+                    &mut lengths,
+                    $rows,
+                    $cols,
                 )?
             };
         }
@@ -140,14 +142,28 @@ impl SourceWeights {
                 });
             }
             blocks.push(Block {
-                norm1, q, k, v, o, norm2, router, experts,
+                norm1,
+                q,
+                k,
+                v,
+                o,
+                norm2,
+                router,
+                experts,
             });
         }
         let final_norm = p!(1, c.width);
         if cursor != model.weights.len() {
             return Err(error("Unexpected trailing TARS weights"));
         }
-        Ok(Self { tensors, lengths, token, position, blocks, final_norm })
+        Ok(Self {
+            tensors,
+            lengths,
+            token,
+            position,
+            blocks,
+            final_norm,
+        })
     }
 
     fn get(&self, id: usize) -> Tensor<2> {
@@ -207,7 +223,9 @@ fn read_values(tensor: &Tensor<2>) -> Result<Vec<f64>> {
 
 fn rmsnorm(x: Tensor<2>, weights: &SourceWeights, id: usize) -> Tensor<2> {
     // Equivalent to Python TARS RMSNorm with eps=1e-6 for f32 input.
-    let inverse = ((x.clone() * x.clone()).mean_dim(1) + 1.0e-6).sqrt().recip();
+    let inverse = ((x.clone() * x.clone()).mean_dim(1) + 1.0e-6)
+        .sqrt()
+        .recip();
     x * inverse * weights.get(id)
 }
 
@@ -215,7 +233,11 @@ fn linear(x: Tensor<2>, weights: &SourceWeights, id: usize) -> Tensor<2> {
     x.matmul(weights.get(id))
 }
 
-fn topk_indices(probabilities: &Tensor<2>, config: &ModelConfig, positions: usize) -> Result<Vec<Vec<usize>>> {
+fn topk_indices(
+    probabilities: &Tensor<2>,
+    config: &ModelConfig,
+    positions: usize,
+) -> Result<Vec<Vec<usize>>> {
     let data = probabilities
         .clone()
         .to_data()
@@ -254,7 +276,10 @@ pub fn forward_backward(
         || n != targets.len()
         || n != loss_mask.len()
         || !loss_mask.iter().any(|&enabled| enabled)
-        || input.iter().chain(targets.iter()).any(|&id| id >= c.vocab_size)
+        || input
+            .iter()
+            .chain(targets.iter())
+            .any(|&id| id >= c.vocab_size)
     {
         return Err(error("Invalid tiny TARS Burn tokens, targets or mask"));
     }
@@ -262,9 +287,11 @@ pub fn forward_backward(
     let parameters = SourceWeights::create(model, &device)?;
     let mut rows = Vec::with_capacity(n);
     for (position, &token_id) in input.iter().enumerate() {
-        let embedding = parameters.get(parameters.token)
+        let embedding = parameters
+            .get(parameters.token)
             .slice([token_id..token_id + 1, 0..c.width]);
-        let position_embedding = parameters.get(parameters.position)
+        let position_embedding = parameters
+            .get(parameters.position)
             .slice([position..position + 1, 0..c.width]);
         rows.push(embedding + position_embedding);
     }
@@ -306,16 +333,18 @@ pub fn forward_backward(
             let mut selected_sum = Tensor::<2>::zeros([1, 1], &device);
             for &expert_id in chosen {
                 counts[expert_id] += 1;
-                selected_sum = selected_sum + probs.clone().slice([
-                    position..position + 1, expert_id..expert_id + 1
-                ]);
+                selected_sum = selected_sum
+                    + probs
+                        .clone()
+                        .slice([position..position + 1, expert_id..expert_id + 1]);
             }
             let mut output = Tensor::<2>::zeros([1, c.width], &device);
             for &expert_id in chosen {
                 let expert = &block.experts[expert_id];
-                let score = probs.clone().slice([
-                    position..position + 1, expert_id..expert_id + 1
-                ]) / selected_sum.clone();
+                let score = probs
+                    .clone()
+                    .slice([position..position + 1, expert_id..expert_id + 1])
+                    / selected_sum.clone();
                 let gate = activation::silu(linear(row.clone(), &parameters, expert.gate));
                 let up = linear(row.clone(), &parameters, expert.up);
                 let result = linear(gate * up, &parameters, expert.down);
@@ -342,8 +371,10 @@ pub fn forward_backward(
     let mut active_count = 0;
     for (position, (&target_id, &active)) in targets.iter().zip(loss_mask).enumerate() {
         if active {
-            lm = lm - log_probs.clone()
-                .slice([position..position + 1, target_id..target_id + 1]);
+            lm = lm
+                - log_probs
+                    .clone()
+                    .slice([position..position + 1, target_id..target_id + 1]);
             active_count += 1;
         }
     }
@@ -484,7 +515,10 @@ pub fn check_python_fixture(fixture: serde_json::Value) -> Result<PythonBurnPari
             report.skipped_tie_cases += 1;
             continue;
         }
-        let step = case.steps.first().ok_or_else(|| error("Empty source parity trace"))?;
+        let step = case
+            .steps
+            .first()
+            .ok_or_else(|| error("Empty source parity trace"))?;
         let model = CpuModel {
             config: case.config,
             weights: case.weights,
@@ -494,14 +528,19 @@ pub fn check_python_fixture(fixture: serde_json::Value) -> Result<PythonBurnPari
         if result.gradients.len() != step.gradients.len()
             || result.present.len() != step.present.len()
         {
-            return Err(error(format!("Python parity {} mismatched gradient dimensions", case.name)));
+            return Err(error(format!(
+                "Python parity {} mismatched gradient dimensions",
+                case.name
+            )));
         }
         let mut error_squared = 0.0;
         let mut reference_squared = 0.0;
         for (&actual, &expected) in result.gradients.iter().zip(&step.gradients) {
             let diff = (actual - expected).abs();
             if !diff.is_finite() {
-                return Err(error("Burn/Python parity produced a non-finite gradient delta"));
+                return Err(error(
+                    "Burn/Python parity produced a non-finite gradient delta",
+                ));
             }
             report.max_gradient_abs = report.max_gradient_abs.max(diff);
             error_squared += diff * diff;
@@ -509,11 +548,14 @@ pub fn check_python_fixture(fixture: serde_json::Value) -> Result<PythonBurnPari
         }
         let relative = (error_squared / reference_squared.max(1e-30)).sqrt();
         report.max_gradient_relative_l2 = report.max_gradient_relative_l2.max(relative);
-        report.max_language_loss_abs = report.max_language_loss_abs
+        report.max_language_loss_abs = report
+            .max_language_loss_abs
             .max((result.language_loss - step.language_loss).abs());
-        report.max_router_aux_loss_abs = report.max_router_aux_loss_abs
+        report.max_router_aux_loss_abs = report
+            .max_router_aux_loss_abs
             .max((result.router_aux_loss - step.router_aux_loss).abs());
-        report.max_total_loss_abs = report.max_total_loss_abs
+        report.max_total_loss_abs = report
+            .max_total_loss_abs
             .max((result.total_loss - step.total_loss).abs());
         report.all_expert_presence_match &= result.present == step.present;
         report.checked_cases += 1;
@@ -534,7 +576,10 @@ mod tests {
 
     fn check(cfg: ModelConfig, input: &[usize], mask: &[bool]) {
         let m = CpuModel::new(cfg, 71).unwrap();
-        let targets: Vec<usize> = input.iter().map(|&x| (x + 1) % m.config.vocab_size).collect();
+        let targets: Vec<usize> = input
+            .iter()
+            .map(|&x| (x + 1) % m.config.vocab_size)
+            .collect();
         let result = parity(&m, input, &targets, mask).unwrap();
         assert!(result.passed, "Burn TARS f32 mismatch: {result:?}");
     }
@@ -543,10 +588,17 @@ mod tests {
     fn tars_top2_moe_causal_multihead_parity() {
         check(
             ModelConfig {
-                vocab_size: 16, context: 3, width: 8, heads: 2, ff_width: 8,
-                layers: 1, experts: 3, top_k: 2,
+                vocab_size: 16,
+                context: 3,
+                width: 8,
+                heads: 2,
+                ff_width: 8,
+                layers: 1,
+                experts: 3,
+                top_k: 2,
             },
-            &[1, 6, 3], &[true, false, true],
+            &[1, 6, 3],
+            &[true, false, true],
         );
     }
 
@@ -554,10 +606,17 @@ mod tests {
     fn tars_top1_sparse_expert_activity_parity() {
         check(
             ModelConfig {
-                vocab_size: 16, context: 3, width: 8, heads: 2, ff_width: 8,
-                layers: 1, experts: 4, top_k: 1,
+                vocab_size: 16,
+                context: 3,
+                width: 8,
+                heads: 2,
+                ff_width: 8,
+                layers: 1,
+                experts: 4,
+                top_k: 1,
             },
-            &[1, 3, 5], &[true, true, true],
+            &[1, 3, 5],
+            &[true, true, true],
         );
     }
 
@@ -565,19 +624,36 @@ mod tests {
     fn tars_two_layers_all_experts_parity() {
         check(
             ModelConfig {
-                vocab_size: 16, context: 3, width: 8, heads: 2, ff_width: 8,
-                layers: 2, experts: 3, top_k: 3,
+                vocab_size: 16,
+                context: 3,
+                width: 8,
+                heads: 2,
+                ff_width: 8,
+                layers: 2,
+                experts: 3,
+                top_k: 3,
             },
-            &[1, 6], &[true, false],
+            &[1, 6],
+            &[true, false],
         );
     }
 
     #[test]
     fn empty_mask_rejected_before_burn_execution() {
-        let m = CpuModel::new(ModelConfig {
-            vocab_size: 16, context: 3, width: 8, heads: 2,
-            ff_width: 8, layers: 1, experts: 3, top_k: 2,
-        }, 33).unwrap();
+        let m = CpuModel::new(
+            ModelConfig {
+                vocab_size: 16,
+                context: 3,
+                width: 8,
+                heads: 2,
+                ff_width: 8,
+                layers: 1,
+                experts: 3,
+                top_k: 2,
+            },
+            33,
+        )
+        .unwrap();
         assert!(forward_backward(&m, &[1, 2], &[2, 3], &[false, false]).is_err());
     }
 }

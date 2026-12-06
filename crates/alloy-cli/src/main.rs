@@ -418,12 +418,21 @@ fn run_burn_tars_parity(args: &[String]) -> Result<()> {
         }
     } else {
         let cfg = ModelConfig {
-            vocab_size: 16, context: 3, width: 8, heads: 2,
-            ff_width: 8, layers: 1, experts: 3, top_k: 2,
+            vocab_size: 16,
+            context: 3,
+            width: 8,
+            heads: 2,
+            ff_width: 8,
+            layers: 1,
+            experts: 3,
+            top_k: 2,
         };
         let model = CpuModel::new(cfg, 71)?;
         let report = alloy_backend::burn_tars::parity(
-            &model, &[1, 6, 3], &[6, 3, 11], &[true, false, true],
+            &model,
+            &[1, 6, 3],
+            &[6, 3, 11],
+            &[true, false, true],
         )?;
         println!("{}", serde_json::to_string_pretty(&report)?);
         if !report.passed {
@@ -435,12 +444,14 @@ fn run_burn_tars_parity(args: &[String]) -> Result<()> {
 
 #[cfg(not(feature = "burn-flex"))]
 fn run_burn_tars_parity(_args: &[String]) -> Result<()> {
-    Err(error("Burn TARS parity disabled; build with --features burn-flex"))
+    Err(error(
+        "Burn TARS parity disabled; build with --features burn-flex",
+    ))
 }
 
 fn usage() {
     println!(
-        r#"ARcHi ALLOY-RS v0.3-gate0 â correctness-first Rust training runtime
+        r#"ARcHi ALLOY-RS v0.3-gate0 Ã¢ÂÂ correctness-first Rust training runtime
 Commands:
   alloy demo [--steps 3] [--out alloy-run] [--resume CHECKPOINT]
   alloy train --export PRIVATE_DIR --pin SHA64 --governance-reviewed --experimental-byte-adapter [--steps 3] [--out DIR] [--resume CHECKPOINT]
@@ -507,7 +518,7 @@ fn run() -> Result<()> {
             let result = alloy_backend::burn_flex_probe()?;
             println!("{}", serde_json::to_string_pretty(&result)?);
             Ok(())
-        },
+        }
         "burn-tars-parity" => run_burn_tars_parity(&args),
         "tars-parity" => run_tars_parity(&args),
         "packed-inspect" => run_packed_inspect(&args),
