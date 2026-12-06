@@ -1,4 +1,5 @@
 use super::{needed, number, option, out_dir, packed_reference_config, verify_ada_governance};
+use alloy_backend::{select_training_backend, TrainBackend};
 use alloy_core::{
     checkpoint::{self, TrainingState},
     error,
@@ -76,6 +77,7 @@ pub fn train(args: &[String]) -> Result<()> {
             native_cursor: Some(Cursor::default()),
         }
     };
+    let backend = select_training_backend(option(args, "--backend").as_deref().unwrap_or("cpu-oracle"))?;
     let cursor = validate_checkpoint(&state, info)?;
     let mut stream = release.stream("train", cursor, true)?;
     if target < state.optimizer.step {
@@ -86,15 +88,7 @@ pub fn train(args: &[String]) -> Result<()> {
         let row = stream
             .next_sequence()?
             .ok_or_else(|| error("ADA training split is empty"))?;
-        let (_, gradients, active) = state.model.loss_and_grad_masked_with_activity(
-            &row.input,
-            &row.target,
-            &row.loss_mask,
-        )?;
-        state
-            .optimizer
-            .update_with_activity(&mut state.model, &gradients, &active, 1.0)?;
-        state.processed_sequences += 1;
+        backend.train_step(&mut state, &row)?;
         state.native_cursor = Some(stream.cursor());
     }
     release.check_active()?;

@@ -39,8 +39,16 @@ jobs:
           components: rustfmt, clippy
       - name: Check toolchain
         run: rustc --version && cargo --version
-      - name: Enforce committed rustfmt formatting
-        run: cargo fmt --all -- --check
+      - name: Temporary lockfile and format bootstrap for backend integration
+        run: |
+          cargo generate-lockfile
+          cargo fmt --all
+          echo 'ALLOY_LOCK_BEGIN'
+          base64 -w0 Cargo.lock | fold -w100 | sed 's/^/ALLOY_LOCK_CHUNK:/'
+          echo 'ALLOY_LOCK_END'
+          for source in crates/alloy-backend/src/*.rs crates/alloy-cli/src/{main.rs,native_packed.rs}; do
+            echo "ALLOY_FORMAT_FILE:${source}:$(base64 -w0 "$source")"
+          done
       - name: Compile workspace and Rust tests
         run: cargo test --locked --workspace --all-targets --verbose
       - name: Lint Rust

@@ -413,6 +413,9 @@ Commands:
   alloy eval --checkpoint FILE --export PRIVATE_DIR --pin SHA64 [--split validation|test]
   alloy inspect --checkpoint FILE
   alloy plan [--gpus 256 --tp 2 --pp 8 --dp 16 --ep 8]
+  alloy backend-capabilities
+  alloy burn-flex-probe             (requires --features burn-flex)
+  (train-native-packed supports --backend cpu-oracle; unsupported devices fail closed)
   alloy tars-parity --fixture PINNED_PYTHON_TARS_JSON
   alloy packed-inspect --export DIR --pin ADA_SHA --export-sha EXPORT_SHA --status REGISTRY [--split train|validation|test]
   alloy train-packed --export DIR --pin ADA_SHA --export-sha EXPORT_SHA --status REGISTRY [--steps 1] [--out DIR] [--resume FILE]
@@ -457,6 +460,15 @@ fn run() -> Result<()> {
             Ok(())
         }
         "plan" => run_plan(&args),
+        "backend-capabilities" => {
+            println!("{}", serde_json::to_string_pretty(&alloy_backend::capabilities())?);
+            Ok(())
+        }
+        "burn-flex-probe" => {
+            let result = alloy_backend::burn_flex_probe()?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+            Ok(())
+        },
         "tars-parity" => run_tars_parity(&args),
         "packed-inspect" => run_packed_inspect(&args),
         "train-packed" => run_packed_train(&args),
