@@ -13,4 +13,5 @@ burn-flex = ["dep:burn"]
 [dependencies]
 alloy-core = { path = "../alloy-core" }
 serde.workspace = true
+serde_json.workspace = true
 burn = { version = "=0.22.1", default-features = false, features = ["std", "flex", "autodiff"], optional = true }
