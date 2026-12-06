@@ -263,7 +263,7 @@ fn run_tars_parity(args: &[String]) -> Result<()> {
     let tokens: Vec<usize> = serde_json::from_value(fixture["input"].clone())?;
     let targets: Vec<usize> = serde_json::from_value(fixture["target"].clone())?;
     let mask: Vec<bool> = serde_json::from_value(fixture["mask"].clone())?;
-    let model = CpuModel { config, weights };
+    let mut model = CpuModel { config, weights };
     model.validate()?;
     if expected_gradients.len() != model.weights.len() {
         return Err(error("Python fixture gradient count differs from Rust model"));
@@ -286,12 +286,24 @@ fn run_tars_parity(args: &[String]) -> Result<()> {
         max_abs = max_abs.max(diff.abs());
     }
     let relative_l2 = (diff_sq / ref_sq.max(1e-30)).sqrt();
+    let expected_after: Vec<f64> = serde_json::from_value(fixture["after_adamw"].clone())?;
+    if expected_after.len() != model.weights.len() {
+        return Err(error("Python optimizer fixture weight count differs from Rust"));
+    }
+    let (_, update_gradients, activity) =
+        model.loss_and_grad_masked_with_activity(&tokens, &targets, &mask)?;
+    let mut adamw = alloy_core::optim::AdamW::new(model.weights.len(), 0.005)?;
+    adamw.update_with_activity(&mut model, &update_gradients, &activity, 1.0)?;
+    let adamw_max_abs = model.weights.iter().zip(expected_after.iter())
+        .map(|(&actual, &reference)| (actual - reference).abs())
+        .fold(0.0f64, f64::max);
     let pass = (language - reference_lm).abs() <= 1e-4
         && (auxiliary - reference_aux).abs() <= 1e-4
         && (total - reference_total).abs() <= 1e-4
         && (objective - reference_total).abs() <= 1e-4
         && relative_l2 <= 5e-3
-        && max_abs <= 5e-4;
+        && max_abs <= 5e-4
+        && adamw_max_abs <= 5e-5;
     println!("{}", serde_json::json!({
         "reference":fixture["reference"],
         "parameters":model.weights.len(),
@@ -303,6 +315,7 @@ fn run_tars_parity(args: &[String]) -> Result<()> {
         "reference_total_loss":reference_total,
         "gradient_relative_l2":relative_l2,
         "gradient_max_absolute_error":max_abs,
+        "adamw_step_max_absolute_error":adamw_max_abs,
         "passed":pass,
         "backend":"rust-cpu-f64-oracle",
         "precision_note":"Python TARS RMSNorm explicitly accumulates variance in FP32"
