@@ -403,6 +403,41 @@ fn run_tars_parity(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "burn-flex")]
+fn run_burn_tars_parity(args: &[String]) -> Result<()> {
+    if let Some(path) = option(args, "--fixture") {
+        let path = PathBuf::from(path);
+        if path.is_symlink() {
+            return Err(error("Source parity fixture cannot be a symbolic link"));
+        }
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let report = alloy_backend::burn_tars::check_python_fixture(value)?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if !report.passed {
+            return Err(error("Burn Flex and pinned Python TARS parity failed"));
+        }
+    } else {
+        let cfg = ModelConfig {
+            vocab_size: 16, context: 3, width: 8, heads: 2,
+            ff_width: 8, layers: 1, experts: 3, top_k: 2,
+        };
+        let model = CpuModel::new(cfg, 71)?;
+        let report = alloy_backend::burn_tars::parity(
+            &model, &[1, 6, 3], &[6, 3, 11], &[true, false, true],
+        )?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if !report.passed {
+            return Err(error("Burn Flex and f64 TARS oracle parity failed"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "burn-flex"))]
+fn run_burn_tars_parity(_args: &[String]) -> Result<()> {
+    Err(error("Burn TARS parity disabled; build with --features burn-flex"))
+}
+
 fn usage() {
     println!(
         r#"ARcHi ALLOY-RS v0.3-gate0 â correctness-first Rust training runtime
@@ -415,6 +450,7 @@ Commands:
   alloy plan [--gpus 256 --tp 2 --pp 8 --dp 16 --ep 8]
   alloy backend-capabilities
   alloy burn-flex-probe             (requires --features burn-flex)
+  alloy burn-tars-parity [--fixture PYTHON_TRACE_JSON]  (Burn Flex tiny TARS forward/backward reference)
   (train-native-packed supports --backend cpu-oracle; unsupported devices fail closed)
   alloy tars-parity --fixture PINNED_PYTHON_TARS_JSON
   alloy packed-inspect --export DIR --pin ADA_SHA --export-sha EXPORT_SHA --status REGISTRY [--split train|validation|test]
@@ -471,7 +507,8 @@ fn run() -> Result<()> {
             let result = alloy_backend::burn_flex_probe()?;
             println!("{}", serde_json::to_string_pretty(&result)?);
             Ok(())
-        }
+        },
+        "burn-tars-parity" => run_burn_tars_parity(&args)
         "tars-parity" => run_tars_parity(&args),
         "packed-inspect" => run_packed_inspect(&args),
         "train-packed" => run_packed_train(&args),
