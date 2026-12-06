@@ -187,6 +187,7 @@ mod tests {
             tokenizer_sha256: None,
             export_manifest_sha256: None,
             native_cursor: None,
+            training_backend: None,
         }
     }
 
