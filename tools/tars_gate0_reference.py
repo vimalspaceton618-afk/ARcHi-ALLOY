@@ -65,8 +65,10 @@ def main():
 
     params = dict(net.named_parameters())
     weights, gradients = [], []
+    layout_entries = []
 
     def add_parameter(name, *, part=None, transpose=False):
+        layout_entries.append((name, part, transpose))
         parameter = params[name]
         tensor = parameter.detach()
         grad = parameter.grad
@@ -110,6 +112,24 @@ def main():
         raise AssertionError(
             f"Flat Rust layout missing weights: {len(weights)} / {torch_model_count}"
         )
+    # Compare a real AdamW step, including skip-on-None behavior for
+    # inactive experts. This has the same clipping and optimizer policy as
+    # ALLOY's CPU reference, not an inferred weight-update formula.
+    optimizer = torch.optim.AdamW(net.parameters(), lr=0.005, betas=(0.9, 0.999),
+                                  eps=1e-8, weight_decay=0.01)
+    torch.nn.utils.clip_grad_norm_(net.parameters(), max_norm=1.0)
+    optimizer.step()
+    updated_weights = []
+    for name, part, transpose in layout_entries:
+        tensor = params[name].detach()
+        if part is not None:
+            tensor = tensor[part[0]:part[1]]
+        if transpose:
+            tensor = tensor.transpose(0, 1)
+        updated_weights.extend(float(x) for x in tensor.contiguous().reshape(-1).tolist())
+    if len(updated_weights) != torch_model_count:
+        raise AssertionError("Python AdamW fixture has incorrect weight count")
+
     fixture = {
         "reference": "Python TARS tars.neural.TarsSparseTransformer",
         "torch_version": torch.__version__,
@@ -125,6 +145,7 @@ def main():
         },
         "weights": weights,
         "gradients": gradients,
+        "after_adamw": updated_weights,
         "input": input_ids,
         "target": target_ids,
         "mask": mask,
