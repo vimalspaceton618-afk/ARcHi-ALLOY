@@ -1,6 +1,7 @@
-//! ALLOY training backend contract. CPU oracle is the only backend currently
-//! authorized to update model weights. Burn Flex is a CPU autodiff *probe*,
-//! NOT a drop-in replacement for TARS or a CUDA/ROCm training implementation.
+//! ALLOY training backend contract. Both the audited CPU FP64 oracle and an
+//! opt-in Burn Flex CPU f32 forward/backward + host FP64 AdamW are available.
+//! Burn training remains tiny, CPU-only, and parity-guarded on every step;
+//! it does not provide GPU kernels, BF16, or scalable optimizer sharding.
 //!
 //! This crate avoids device "auto" choices: no CUDA/ROCm fallback to CPU is
 //! permitted, and GPU availability is never inferred from a crate feature.
@@ -13,6 +14,9 @@ mod burn_flex;
 
 #[cfg(feature = "burn-flex")]
 pub mod burn_tars;
+
+#[cfg(feature = "burn-flex")]
+mod burn_training;
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct BackendCapability {
@@ -39,10 +43,10 @@ pub fn capabilities() -> Vec<BackendCapability> {
         BackendCapability {
             name: "burn-flex",
             device: "cpu",
-            training: false,
+            training: cfg!(feature = "burn-flex"),
             probe: cfg!(feature = "burn-flex"),
-            precision: "f32",
-            evidence: "Opt-in tensor/autograd numerical probe only",
+            precision: "f32 graph / f64 host optimizer",
+            evidence: "Tiny Burn Flex CPU TARS f32 gradients, FP64 host AdamW, oracle-guarded step and v4 checkpoint",
         },
         BackendCapability {
             name: "cuda",
@@ -90,6 +94,9 @@ impl TrainBackend for CpuOracle {
 
     fn train_step(&self, state: &mut TrainingState, batch: &Sequence) -> Result<StepReport> {
         state.validate()?;
+        if state.training_backend.is_some() {
+            return Err(error("CPU oracle cannot continue a Burn Flex checkpoint"));
+        }
         let next = state
             .processed_sequences
             .checked_add(1)
@@ -116,14 +123,40 @@ impl TrainBackend for CpuOracle {
     }
 }
 
-/// No automatic fallback. Requests for a backend without a verified TARS
-/// training implementation are rejected *before* training starts.
-pub fn select_training_backend(name: &str) -> Result<CpuOracle> {
+/// Explicit selection; no GPU fallback. A production Burn GPU backend is
+/// intentionally absent. The opt-in CPU f32 path is not an accelerator.
+#[derive(Clone, Copy, Debug)]
+pub enum SelectedBackend {
+    Cpu(CpuOracle),
+    #[cfg(feature = "burn-flex")]
+    BurnFlex(burn_training::BurnFlexTraining),
+}
+
+impl TrainBackend for SelectedBackend {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Cpu(inner) => inner.name(),
+            #[cfg(feature = "burn-flex")]
+            Self::BurnFlex(inner) => inner.name(),
+        }
+    }
+
+    fn train_step(&self, state: &mut TrainingState, batch: &Sequence) -> Result<StepReport> {
+        match self {
+            Self::Cpu(inner) => inner.train_step(state, batch),
+            #[cfg(feature = "burn-flex")]
+            Self::BurnFlex(inner) => inner.train_step(state, batch),
+        }
+    }
+}
+
+pub fn select_training_backend(name: &str) -> Result<SelectedBackend> {
     match name {
-        "cpu-oracle" => Ok(CpuOracle),
-        "burn-flex" => Err(error(
-            "Burn Flex supports a gradient probe only; TARS training parity not implemented",
-        )),
+        "cpu-oracle" => Ok(SelectedBackend::Cpu(CpuOracle)),
+        #[cfg(feature = "burn-flex")]
+        "burn-flex" => Ok(SelectedBackend::BurnFlex(burn_training::BurnFlexTraining)),
+        #[cfg(not(feature = "burn-flex"))]
+        "burn-flex" => Err(error("Burn Flex CPU training disabled; build with --features burn-flex")),
         "cuda" => Err(error(
             "CUDA training backend is unavailable; no GPU kernels or parity verified",
         )),
@@ -193,12 +226,17 @@ mod tests {
 
     #[test]
     fn unsupported_requests_fail_closed() {
-        for request in ["burn-flex", "cuda", "rocm", "auto", "wgpu", ""] {
+        for request in ["cuda", "rocm", "auto", "wgpu", ""] {
             assert!(select_training_backend(request).is_err(), "{request}");
         }
         assert!(select_training_backend("cpu-oracle").is_ok());
+        #[cfg(not(feature = "burn-flex"))]
+        assert!(select_training_backend("burn-flex").is_err());
+        #[cfg(feature = "burn-flex")]
+        assert!(select_training_backend("burn-flex").is_ok());
         let capabilities = capabilities();
-        assert_eq!(capabilities.iter().filter(|b| b.training).count(), 1);
+        let expected = if cfg!(feature = "burn-flex") { 2 } else { 1 };
+        assert_eq!(capabilities.iter().filter(|b| b.training).count(), expected);
         assert!(!capabilities.iter().any(|b| b.name == "cuda" && b.probe));
     }
 
