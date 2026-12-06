@@ -1,4 +1,6 @@
 //! ALLOY-RS: Rust-native experimental training command line.
+mod native_packed;
+mod tars_trace;
 use alloy_core::{
     checkpoint::{self, TrainingState},
     data::Corpus,
@@ -202,10 +204,10 @@ fn packed_args(args: &[String], split: &str) -> Result<(Corpus, packed::PackedIn
     packed::load(&root, &pin, &export_sha, split)
 }
 
-fn packed_reference_config(info: &packed::PackedInfo) -> ModelConfig {
+fn packed_reference_config(vocab_size: usize, context: usize) -> ModelConfig {
     ModelConfig {
-        vocab_size: info.vocab_size,
-        context: info.sequence_length,
+        vocab_size,
+        context,
         width: 2,
         heads: 1,
         ff_width: 3,
@@ -228,7 +230,7 @@ fn run_packed_train(args: &[String]) -> Result<()> {
     if !(1..=1000).contains(&steps) {
         return Err(error("Packed CPU oracle requires 1..=1000 steps"));
     }
-    let expected = packed_reference_config(&summary);
+    let expected = packed_reference_config(summary.vocab_size, summary.sequence_length);
     expected.validate()?;
     let dir = out_dir(args);
     let mut state: TrainingState = if let Some(resume) = option(args, "--resume") {
@@ -282,7 +284,8 @@ fn run_packed_eval(args: &[String]) -> Result<()> {
     if state.release_manifest_sha256.as_deref() != Some(summary.release_manifest_sha256.as_str())
         || state.tokenizer_sha256.as_deref() != Some(summary.tokenizer_sha256.as_str())
         || state.export_manifest_sha256.as_deref() != Some(summary.export_manifest_sha256.as_str())
-        || state.model.config != packed_reference_config(&summary)
+        || state.model.config
+            != packed_reference_config(summary.vocab_size, summary.sequence_length)
     {
         return Err(error(
             "Packed evaluation checkpoint/architecture/release mismatch",
@@ -313,6 +316,9 @@ fn run_tars_parity(args: &[String]) -> Result<()> {
     let fixture: serde_json::Value = serde_json::from_slice(&fs::read(fixture_path)?)?;
     if fixture["reference"] != "Python TARS tars.neural.TarsSparseTransformer" {
         return Err(error("Unrecognized neural reference fixture"));
+    }
+    if let Some(cases) = fixture.get("cases") {
+        return tars_trace::check(cases.clone());
     }
     let config: ModelConfig = serde_json::from_value(fixture["config"].clone())?;
     let weights: Vec<f64> = serde_json::from_value(fixture["weights"].clone())?;
@@ -411,6 +417,9 @@ Commands:
   alloy packed-inspect --export DIR --pin ADA_SHA --export-sha EXPORT_SHA --status REGISTRY [--split train|validation|test]
   alloy train-packed --export DIR --pin ADA_SHA --export-sha EXPORT_SHA --status REGISTRY [--steps 1] [--out DIR] [--resume FILE]
   alloy eval-packed --checkpoint FILE --export DIR --pin ADA_SHA --export-sha EXPORT_SHA --status REGISTRY [--split validation|test]
+  alloy native-packed-inspect --release-dir DIR --pin ADA_SHA --status REGISTRY
+  alloy train-native-packed --release-dir DIR --pin ADA_SHA --status REGISTRY [--steps 1] [--out DIR] [--resume FILE]
+  alloy eval-native-packed --release-dir DIR --pin ADA_SHA --status REGISTRY --checkpoint FILE [--split validation|test]
   (On Windows use --python python; Linux defaults to python3)
 
 IMPORTANT: v0.1 is a CPU FP64 oracle with genuine TARS-like attention/MoE
@@ -452,6 +461,9 @@ fn run() -> Result<()> {
         "packed-inspect" => run_packed_inspect(&args),
         "train-packed" => run_packed_train(&args),
         "eval-packed" => run_packed_eval(&args),
+        "native-packed-inspect" => native_packed::inspect(&args),
+        "train-native-packed" => native_packed::train(&args),
+        "eval-native-packed" => native_packed::evaluate(&args),
         "-h" | "--help" | "help" => {
             usage();
             Ok(())

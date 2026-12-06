@@ -1,168 +1,154 @@
 #!/usr/bin/env python3
-"""Generate a fresh, pinned Python TARS CPU fixture for ALLOY Gate 0.
-
-This script deliberately uses the ACTUAL TARS source, not an independently
-rewritten formula. It exports shared tiny-model parameters and gradients in
-ALLOY's flattened Rust layout for precise one-step numerical comparison.
-Usage:
-  python tools/tars_gate0_reference.py --tars-root /tmp/ada/Next-gen-src/Tars \
-      --output /tmp/tars-reference.json
-"""
+"""Generate numerical traces with the pinned CPU Python TARS implementation."""
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import sys
 from pathlib import Path
 
 
-def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("--tars-root", type=Path, required=True)
-    p.add_argument("--output", type=Path, required=True)
-    args = p.parse_args()
-    import importlib.util
-    import torch
-    import torch.nn.functional as F
-    # Load the exact pinned neural.py without package __init__ side effects.
-    spec = importlib.util.spec_from_file_location(
-        "alloy_pinned_tars_neural", args.tars_root / "tars" / "neural.py"
+def parameter_layout(config):
+    yield "token_embedding.weight", None, False
+    yield "position_embedding.weight", None, False
+    for layer in range(config.n_layers):
+        prefix = f"blocks.{layer}"
+        yield f"{prefix}.attention_norm.weight", None, False
+        for index in range(3):
+            yield (f"{prefix}.attention.query_key_value.weight",
+                   slice(index * config.d_model, (index + 1) * config.d_model), True)
+        yield f"{prefix}.attention.output.weight", None, True
+        yield f"{prefix}.moe_norm.weight", None, False
+        yield f"{prefix}.moe.router.weight", None, True
+        for expert in range(config.n_experts):
+            for projection in ("gate", "value", "output"):
+                yield f"{prefix}.moe.experts.{expert}.{projection}.weight", None, True
+    yield "final_norm.weight", None, False
+
+
+def trace(module, torch, *, name, experts, top_k, layers, samples, tie=False):
+    torch.manual_seed(6731)
+    config = module.NeuralConfig(
+        vocab_size=16, max_seq_len=3, d_model=8, n_layers=layers, n_heads=2,
+        d_ff=8, n_experts=experts, top_k=top_k, dropout=0.0, router_aux_weight=0.01,
     )
+    net = module.TarsSparseTransformer(config).double().train()
+    if tie:
+        # Exact two-expert boundary tie at the first step; compare the actual
+        # pinned torch.topk tie choice. Subsequent updates can break the tie.
+        with torch.no_grad():
+            net.blocks[0].moe.router.weight.zero_()
+    params = dict(net.named_parameters())
+    layout = list(parameter_layout(config))
+
+    def flatten(extract):
+        values = []
+        for key, part, transpose in layout:
+            parameter = params[key]
+            tensor = extract(parameter)
+            if part is not None:
+                tensor = tensor[part]
+            if transpose:
+                tensor = tensor.transpose(0, 1)
+            values.extend(tensor.reshape(-1).tolist())
+        if len(values) != sum(p.numel() for p in params.values()):
+            raise AssertionError("Flat Rust layout lost parameters")
+        return values
+
+    def state_tensor(parameter, key):
+        value = optimizer.state.get(parameter, {}).get(key)
+        return torch.zeros_like(parameter) if value is None else value
+
+    weights = flatten(lambda p: p.detach())
+    optimizer = torch.optim.AdamW(net.parameters(), lr=0.005, betas=(0.9, 0.999),
+                                  eps=1e-8, weight_decay=0.01, foreach=False)
+    steps = []
+    for tokens, targets, mask in samples:
+        optimizer.zero_grad(set_to_none=True)
+        # ADA targets are already shifted and use ADA token roles. The
+        # source labels API shifts targets and assumes ByteTokenizer IDs.
+        forward = net(torch.tensor([tokens], dtype=torch.long))
+        active = torch.tensor(mask, dtype=torch.bool)
+        language = torch.nn.functional.cross_entropy(
+            forward["logits"][0][active], torch.tensor(targets)[active])
+        auxiliary = forward["router_loss"]
+        total = language + config.router_aux_weight * auxiliary
+        total.backward()
+        gradients = flatten(lambda p: torch.zeros_like(p) if p.grad is None else p.grad)
+        present = flatten(lambda p: torch.full_like(p, p.grad is not None, dtype=torch.bool))
+        norm = torch.nn.utils.clip_grad_norm_(net.parameters(), max_norm=1.0)
+        optimizer.step()
+
+        def counter(parameter):
+            return torch.full_like(parameter, int(optimizer.state.get(parameter, {}).get("step", 0)),
+                                   dtype=torch.long)
+
+        steps.append({
+            "input": tokens, "target": targets, "mask": mask,
+            "language_loss": language.item(), "router_aux_loss": auxiliary.item(),
+            "total_loss": total.item(), "gradient_norm": norm.item(),
+            "gradients": gradients, "present": present,
+            "after_adamw": flatten(lambda p: p.detach()),
+            "first": flatten(lambda p: state_tensor(p, "exp_avg")),
+            "second": flatten(lambda p: state_tensor(p, "exp_avg_sq")),
+            "individual_steps": flatten(counter),
+        })
+    if name == "top1_sparse":
+        patterns = {tuple(step["present"]) for step in steps}
+        if len(patterns) < 2 or not any(not flag for flag in steps[0]["present"]):
+            raise AssertionError("Sparse trace must change expert optimizer activity")
+    return {
+        "name": name,
+        "config": {
+            "vocab_size": config.vocab_size, "context": config.max_seq_len,
+            "width": config.d_model, "heads": config.n_heads, "ff_width": config.d_ff,
+            "layers": config.n_layers, "experts": config.n_experts, "top_k": config.top_k,
+        },
+        "weights": weights, "steps": steps,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tars-root", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    import torch
+
+    torch.set_num_threads(1)
+    spec = importlib.util.spec_from_file_location(
+        "alloy_pinned_tars_neural", args.tars_root / "tars" / "neural.py")
     if spec is None or spec.loader is None:
         raise RuntimeError("Cannot load pinned TARS source")
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
-    NeuralConfig = module.NeuralConfig
-    TarsSparseTransformer = module.TarsSparseTransformer
 
-    torch.manual_seed(6731)
-    config = NeuralConfig(
-        vocab_size=16, max_seq_len=3, d_model=8, n_layers=1, n_heads=2,
-        d_ff=8, n_experts=3, top_k=2, dropout=0.0, router_aux_weight=0.01,
-    )
-    net = TarsSparseTransformer(config).double()
-    net.train()
-
-    # Input and next-token targets are ALREADY shifted by the official
-    # ADA packed loader. The native TARS forward labels= API shifts again
-    # and has a fixed ByteTokenizer.pad_id, so use its forward logits and
-    # apply the supplied target mask here to compare the same objective.
-    input_ids = [1, 6, 3]
-    target_ids = [6, 3, 11]
-    mask = [True, False, True]
-    input_tensor = torch.tensor([input_ids], dtype=torch.long)
-    target_tensor = torch.tensor(target_ids, dtype=torch.long)
-    mask_tensor = torch.tensor(mask, dtype=torch.bool)
-    forward = net(input_tensor)
-    language = F.cross_entropy(
-        forward["logits"].reshape(-1, config.vocab_size)[mask_tensor],
-        target_tensor[mask_tensor],
-    )
-    auxiliary = forward["router_loss"]
-    total = language + config.router_aux_weight * auxiliary
-    total.backward()
-
-    params = dict(net.named_parameters())
-    weights, gradients = [], []
-    layout_entries = []
-
-    def add_parameter(name, *, part=None, transpose=False):
-        layout_entries.append((name, part, transpose))
-        parameter = params[name]
-        tensor = parameter.detach()
-        grad = parameter.grad
-        if part is not None:
-            a, b = part
-            tensor = tensor[a:b]
-            if grad is not None:
-                grad = grad[a:b]
-        if transpose:
-            tensor = tensor.transpose(0, 1)
-            if grad is not None:
-                grad = grad.transpose(0, 1)
-        tensor = tensor.contiguous()
-        weights.extend(float(x) for x in tensor.reshape(-1).tolist())
-        if grad is None:
-            gradients.extend([0.0] * tensor.numel())
-        else:
-            gradients.extend(float(x) for x in grad.contiguous().reshape(-1).tolist())
-
-    add_parameter("token_embedding.weight")
-    add_parameter("position_embedding.weight")
-    for layer in range(config.n_layers):
-        prefix = f"blocks.{layer}"
-        add_parameter(f"{prefix}.attention_norm.weight")
-        qkv_name = f"{prefix}.attention.query_key_value.weight"
-        for index in range(3):
-            add_parameter(qkv_name, part=(index * config.d_model, (index + 1) * config.d_model),
-                          transpose=True)
-        add_parameter(f"{prefix}.attention.output.weight", transpose=True)
-        add_parameter(f"{prefix}.moe_norm.weight")
-        add_parameter(f"{prefix}.moe.router.weight", transpose=True)
-        for expert in range(config.n_experts):
-            eprefix = f"{prefix}.moe.experts.{expert}"
-            add_parameter(f"{eprefix}.gate.weight", transpose=True)
-            add_parameter(f"{eprefix}.value.weight", transpose=True)
-            add_parameter(f"{eprefix}.output.weight", transpose=True)
-    add_parameter("final_norm.weight")
-
-    torch_model_count = sum(p.numel() for p in net.parameters())
-    if len(weights) != torch_model_count or len(gradients) != torch_model_count:
-        raise AssertionError(
-            f"Flat Rust layout missing weights: {len(weights)} / {torch_model_count}"
-        )
-    # Compare a real AdamW step, including skip-on-None behavior for
-    # inactive experts. This has the same clipping and optimizer policy as
-    # ALLOY's CPU reference, not an inferred weight-update formula.
-    optimizer = torch.optim.AdamW(net.parameters(), lr=0.005, betas=(0.9, 0.999),
-                                  eps=1e-8, weight_decay=0.01)
-    torch.nn.utils.clip_grad_norm_(net.parameters(), max_norm=1.0)
-    optimizer.step()
-    updated_weights = []
-    for name, part, transpose in layout_entries:
-        tensor = params[name].detach()
-        if part is not None:
-            tensor = tensor[part[0]:part[1]]
-        if transpose:
-            tensor = tensor.transpose(0, 1)
-        updated_weights.extend(float(x) for x in tensor.contiguous().reshape(-1).tolist())
-    if len(updated_weights) != torch_model_count:
-        raise AssertionError("Python AdamW fixture has incorrect weight count")
-
+    mixed = ([1, 6, 3], [6, 3, 11], [True, False, True])
+    prefix = ([5, 4, 7], [4, 7, 15], [True, False, False])
+    suffix = ([7, 9, 12], [9, 12, 8], [False, False, True])
+    full = ([6, 5], [5, 11], [True, True])
+    cases = [
+        trace(module, torch, name="gate0_top2", experts=3, top_k=2, layers=1,
+              samples=[mixed, prefix, suffix, full]),
+        trace(module, torch, name="top1_sparse", experts=4, top_k=1, layers=1,
+              samples=[([i], [(i + 1) % 16], [True]) for i in (1, 6, 3, 10, 2)]),
+        trace(module, torch, name="two_expert_boundary_tie", experts=2, top_k=1,
+              layers=1, samples=[mixed, prefix, suffix], tie=True),
+        trace(module, torch, name="all_experts_two_layers", experts=3, top_k=3,
+              layers=2, samples=[full, suffix, mixed]),
+    ]
     fixture = {
         "reference": "Python TARS tars.neural.TarsSparseTransformer",
         "torch_version": torch.__version__,
-        "config": {
-            "vocab_size": config.vocab_size,
-            "context": config.max_seq_len,
-            "width": config.d_model,
-            "heads": config.n_heads,
-            "ff_width": config.d_ff,
-            "layers": config.n_layers,
-            "experts": config.n_experts,
-            "top_k": config.top_k,
-        },
-        "weights": weights,
-        "gradients": gradients,
-        "after_adamw": updated_weights,
-        "input": input_ids,
-        "target": target_ids,
-        "mask": mask,
-        "language_loss": float(language.item()),
-        "router_aux_loss": float(auxiliary.item()),
-        "total_loss": float(total.item()),
+        "cases": cases,
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(fixture, separators=(",", ":")) + "\n", encoding="utf-8")
-    print(json.dumps({
-        "parameters": len(weights),
-        "source": fixture["reference"],
-        "language_loss": fixture["language_loss"],
-        "router_aux_loss": fixture["router_aux_loss"],
-        "total_loss": fixture["total_loss"],
-        "reference_fixture": str(args.output),
-    }))
+    args.output.write_text(json.dumps(fixture, separators=(",", ":"), allow_nan=False) + "\n",
+                           encoding="utf-8")
+    for case in cases:
+        print(f'{case["name"]}: {len(case["weights"])} parameters, {len(case["steps"])} updates')
 
 
 if __name__ == "__main__":

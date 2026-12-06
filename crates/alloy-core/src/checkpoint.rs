@@ -16,6 +16,8 @@ pub struct TrainingState {
     pub tokenizer_sha256: Option<String>,
     #[serde(default)]
     pub export_manifest_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_cursor: Option<crate::native_packed::Cursor>,
 }
 impl TrainingState {
     pub fn validate(&self) -> Result<()> {
@@ -27,10 +29,16 @@ impl TrainingState {
         if self.training_source_sha256.len() != 64 {
             return Err(error("Invalid corpus SHA pin"));
         }
-        if self.tokenizer_sha256.is_some() != self.export_manifest_sha256.is_some() {
-            return Err(error(
-                "Tokenizer and packed-export identities must appear together",
-            ));
+        if self.native_cursor.is_some() {
+            if self.export_manifest_sha256.is_some()
+                || self.tokenizer_sha256.is_none()
+                || self.release_manifest_sha256.as_deref() != Some(&self.training_source_sha256)
+                || !crate::packed::sha_valid(&self.training_source_sha256)
+            {
+                return Err(error("Invalid native ADA checkpoint lineage"));
+            }
+        } else if self.tokenizer_sha256.is_some() != self.export_manifest_sha256.is_some() {
+            return Err(error("Incomplete packed-export checkpoint lineage"));
         }
         for sha in [&self.tokenizer_sha256, &self.export_manifest_sha256]
             .into_iter()
@@ -58,7 +66,9 @@ pub fn save(path: &Path, state: &TrainingState) -> Result<()> {
     state.validate()?;
     let serialized = serde_json::to_vec(state)?;
     let envelope = Envelope {
-        format: if state.export_manifest_sha256.is_some() {
+        format: if state.native_cursor.is_some() {
+            "alloy-cpu-checkpoint-v3".to_owned()
+        } else if state.export_manifest_sha256.is_some() {
             "alloy-cpu-checkpoint-v2".to_owned()
         } else {
             "alloy-cpu-checkpoint-v1".to_owned()
@@ -104,8 +114,10 @@ pub fn load(path: &Path) -> Result<TrainingState> {
         return Err(error("Symlinked checkpoint not allowed"));
     }
     let envelope: Envelope = serde_json::from_slice(&fs::read(path)?)?;
-    if envelope.format != "alloy-cpu-checkpoint-v1" && envelope.format != "alloy-cpu-checkpoint-v2"
-    {
+    if !matches!(
+        envelope.format.as_str(),
+        "alloy-cpu-checkpoint-v1" | "alloy-cpu-checkpoint-v2" | "alloy-cpu-checkpoint-v3"
+    ) {
         return Err(error("Unsupported checkpoint schema"));
     }
     let digest = sha256(envelope.payload_json.as_bytes());
@@ -114,6 +126,9 @@ pub fn load(path: &Path) -> Result<TrainingState> {
     }
     let state: TrainingState = serde_json::from_str(&envelope.payload_json)?;
     state.validate()?;
+    if (envelope.format == "alloy-cpu-checkpoint-v3") != state.native_cursor.is_some() {
+        return Err(error("Unexpected native ADA cursor for checkpoint schema"));
+    }
     if envelope.format == "alloy-cpu-checkpoint-v2"
         && (state.tokenizer_sha256.is_none() || state.export_manifest_sha256.is_none())
     {
@@ -153,6 +168,7 @@ mod tests {
             release_manifest_sha256: None,
             tokenizer_sha256: None,
             export_manifest_sha256: None,
+            native_cursor: None,
         })
         .unwrap();
         let obj = payload.as_object_mut().unwrap();
@@ -206,6 +222,7 @@ mod tests {
             release_manifest_sha256: Some("a".repeat(64)),
             tokenizer_sha256: Some("b".repeat(64)),
             export_manifest_sha256: Some("c".repeat(64)),
+            native_cursor: None,
         };
         let path = std::env::temp_dir().join(format!(
             "alloy-v2-{}.json",
@@ -246,6 +263,7 @@ mod tests {
             release_manifest_sha256: None,
             tokenizer_sha256: None,
             export_manifest_sha256: None,
+            native_cursor: None,
         };
         let path = std::env::temp_dir().join(format!(
             "alloy-checkpoint-{}.json",

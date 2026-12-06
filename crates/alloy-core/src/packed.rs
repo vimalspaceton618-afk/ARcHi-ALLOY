@@ -32,7 +32,7 @@ struct PackedRecord {
     loss_mask: Vec<bool>,
 }
 
-fn sha_valid(value: &str) -> bool {
+pub(crate) fn sha_valid(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()

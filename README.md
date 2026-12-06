@@ -136,6 +136,37 @@ flowchart TB
     G --> H["Resume / validation evaluation"]
 ```
 
+## Native ADA Parquet reader
+
+Use an independently verified ADA-Datasets v0.4 release manifest SHA and its
+live governance registry. The native path reads packed Parquet directly and
+preserves the tokenizer IDs and masks published by ADA. The official Python
+governance check still runs when opening a release, before reading a new batch
+and before publishing a checkpoint.
+
+```sh
+cargo run --locked -p alloy-cli --bin alloy -- native-packed-inspect \
+  --release-dir /private/ada-release --pin ADA_SHA --status /private/ada-status.json
+cargo run --locked -p alloy-cli --bin alloy -- train-native-packed \
+  --release-dir /private/ada-release --pin ADA_SHA --status /private/ada-status.json \
+  --steps 3 --out /private/alloy-native-run
+cargo run --locked -p alloy-cli --bin alloy -- eval-native-packed \
+  --release-dir /private/ada-release --pin ADA_SHA --status /private/ada-status.json \
+  --checkpoint /private/alloy-native-run/checkpoint.json --split validation
+```
+
+`native-packed-inspect` streams all three splits and verifies their block and
+supervised-target totals. Training reads only the train split in manifest
+order. Add `--resume` with the native checkpoint to continue at its exact
+shard, row group, row and epoch. Held-out evaluation verifies the selected
+split's totals and weights the loss by supervised tokens.
+
+Use immutable storage for the verified release. The reader hashes each packed
+shard before decoding and holds its file handle through the scan. It bounds
+manifest and Parquet footer size, row-group bytes and decoded batch size.
+The CPU trainer still requires a vocabulary of at most 512 and context of at
+most 32. The JSONL export commands continue to read their existing checkpoints.
+
 ## Architecture and code ownership
 
 - `alloy-core::graph`: independent scalar autodiff / VJP reference.

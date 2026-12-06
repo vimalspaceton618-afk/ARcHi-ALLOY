@@ -9,6 +9,7 @@ pub mod data;
 pub mod graph;
 pub mod mesh;
 pub mod model;
+pub mod native_packed;
 pub mod optim;
 pub mod packed;
 pub mod trainer;
