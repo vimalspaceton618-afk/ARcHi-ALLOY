@@ -451,7 +451,7 @@ fn run_burn_tars_parity(_args: &[String]) -> Result<()> {
 
 fn usage() {
     println!(
-        r#"ARcHi ALLOY-RS v0.3-gate0 Ã¢ÂÂ correctness-first Rust training runtime
+        r#"ARcHi ALLOY-RS v{} CPU research training runtime
 Commands:
   alloy demo [--steps 3] [--out alloy-run] [--resume CHECKPOINT]
   alloy train --export PRIVATE_DIR --pin SHA64 --governance-reviewed --experimental-byte-adapter [--steps 3] [--out DIR] [--resume CHECKPOINT]
@@ -462,22 +462,19 @@ Commands:
   alloy backend-capabilities
   alloy burn-flex-probe             (requires --features burn-flex)
   alloy burn-tars-parity [--fixture PYTHON_TRACE_JSON]  (Burn Flex tiny TARS forward/backward reference)
-  (train-native-packed supports --backend cpu-oracle; unsupported devices fail closed)
+  Native backends: cpu-oracle (default), burn-flex and burn-flex-tensor (require --features burn-flex)
   alloy tars-parity --fixture PINNED_PYTHON_TARS_JSON
   alloy packed-inspect --export DIR --pin ADA_SHA --export-sha EXPORT_SHA --status REGISTRY [--split train|validation|test]
   alloy train-packed --export DIR --pin ADA_SHA --export-sha EXPORT_SHA --status REGISTRY [--steps 1] [--out DIR] [--resume FILE]
   alloy eval-packed --checkpoint FILE --export DIR --pin ADA_SHA --export-sha EXPORT_SHA --status REGISTRY [--split validation|test]
   alloy native-packed-inspect --release-dir DIR --pin ADA_SHA --status REGISTRY
-  alloy train-native-packed --release-dir DIR --pin ADA_SHA --status REGISTRY [--steps 1] [--out DIR] [--resume FILE]
+  alloy train-native-packed --release-dir DIR --pin ADA_SHA --status REGISTRY [--backend NAME] [--steps 1] [--checkpoint-every N] [--out DIR] [--resume FILE]
   alloy eval-native-packed --release-dir DIR --pin ADA_SHA --status REGISTRY --checkpoint FILE [--split validation|test]
   (On Windows use --python python; Linux defaults to python3)
 
-IMPORTANT: v0.1 is a CPU FP64 oracle with genuine TARS-like attention/MoE
-training and checkpoint recovery. It does not run Burn, CUDA, ROCm, NCCL, RCCL,
-FSDP, BF16 or production 131B training. The release document adapter uses byte
-token IDs in the original document adapter. Packed commands use approved BPE
-IDs, masked loss and live ADA release-governance verification through Python. Neither
-path is a production 131B/GPU trainer."#
+Native training preserves ADA BPE IDs and masks. CUDA, ROCm, BF16 and
+distributed execution remain unavailable."#,
+        env!("CARGO_PKG_VERSION")
     );
 }
 fn run() -> Result<()> {
@@ -501,6 +498,7 @@ fn run() -> Result<()> {
                     "steps":state.optimizer.step,
                     "corpus_sha256":state.training_source_sha256,
                     "release_sha256":state.release_manifest_sha256,
+                    "training_backend":state.training_backend.as_deref().unwrap_or("cpu-oracle"),
                     "checkpoint_verified":true
                 })
             );
@@ -527,6 +525,10 @@ fn run() -> Result<()> {
         "native-packed-inspect" => native_packed::inspect(&args),
         "train-native-packed" => native_packed::train(&args),
         "eval-native-packed" => native_packed::evaluate(&args),
+        "--version" | "-V" => {
+            println!("alloy {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         "-h" | "--help" | "help" => {
             usage();
             Ok(())

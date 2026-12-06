@@ -1,5 +1,5 @@
 //! ALLOY training backend contract. Both the audited CPU FP64 oracle and an
-//! opt-in Burn Flex CPU f32 forward/backward + host FP64 AdamW are available.
+//! opt-in Burn Flex CPU graph with host FP64 or tensor FP32 AdamW are available.
 //! Burn training remains tiny, CPU-only, and parity-guarded on every step;
 //! it does not provide GPU kernels, BF16, or scalable optimizer sharding.
 //!
@@ -17,6 +17,9 @@ pub mod burn_tars;
 
 #[cfg(feature = "burn-flex")]
 mod burn_training;
+
+#[cfg(feature = "burn-flex")]
+mod burn_adamw;
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct BackendCapability {
@@ -47,6 +50,14 @@ pub fn capabilities() -> Vec<BackendCapability> {
             probe: cfg!(feature = "burn-flex"),
             precision: "f32 graph / f64 host optimizer",
             evidence: "Tiny Burn Flex CPU TARS f32 gradients, FP64 host AdamW, oracle-guarded step and v4 checkpoint",
+        },
+        BackendCapability {
+            name: "burn-flex-tensor",
+            device: "cpu",
+            training: cfg!(feature = "burn-flex"),
+            probe: false,
+            precision: "f32 graph / f32 tensor AdamW",
+            evidence: "Tiny CPU graph and sparse tensor optimizer with FP64 checks and v5 restart",
         },
         BackendCapability {
             name: "cuda",
@@ -150,13 +161,30 @@ impl TrainBackend for SelectedBackend {
     }
 }
 
+impl SelectedBackend {
+    /// Called only when initializing a fresh run. Resume must preserve every bit.
+    pub fn initialize_weights(&self, model: &mut alloy_core::model::CpuModel) {
+        if self.name() == alloy_core::checkpoint::BURN_TENSOR {
+            for w in &mut model.weights {
+                *w = f64::from(*w as f32);
+            }
+        }
+    }
+}
+
 pub fn select_training_backend(name: &str) -> Result<SelectedBackend> {
     match name {
         "cpu-oracle" => Ok(SelectedBackend::Cpu(CpuOracle)),
         #[cfg(feature = "burn-flex")]
-        "burn-flex" => Ok(SelectedBackend::BurnFlex(burn_training::BurnFlexTraining)),
+        "burn-flex" => Ok(SelectedBackend::BurnFlex(
+            burn_training::BurnFlexTraining::Host,
+        )),
+        #[cfg(feature = "burn-flex")]
+        "burn-flex-tensor" => Ok(SelectedBackend::BurnFlex(
+            burn_training::BurnFlexTraining::Tensor,
+        )),
         #[cfg(not(feature = "burn-flex"))]
-        "burn-flex" => Err(error(
+        "burn-flex" | "burn-flex-tensor" => Err(error(
             "Burn Flex CPU training disabled; build with --features burn-flex",
         )),
         "cuda" => Err(error(
@@ -237,7 +265,7 @@ mod tests {
         #[cfg(feature = "burn-flex")]
         assert!(select_training_backend("burn-flex").is_ok());
         let capabilities = capabilities();
-        let expected = if cfg!(feature = "burn-flex") { 2 } else { 1 };
+        let expected = if cfg!(feature = "burn-flex") { 3 } else { 1 };
         assert_eq!(capabilities.iter().filter(|b| b.training).count(), expected);
         assert!(!capabilities.iter().any(|b| b.name == "cuda" && b.probe));
     }

@@ -77,3 +77,14 @@ never silently resume a Burn checkpoint as CPU or vice versa. Keep
 synthetic ADA CI, exact disk restart, held-out evaluation and
 governance/quarantine checks. This is not CUDA/ROCm/BF16, multi-GPU,
 native Burn tensor optimizer or large-scale training.
+
+## v0.8 CPU backend rules (supersede historical capability descriptions above)
+
+
+Keep the default FP64 oracle, opt-in Burn Flex graph with host FP64 AdamW
+(v4), and opt-in Burn Flex tensor FP32 AdamW (v5) distinct. Never migrate
+a checkpoint implicitly. Run locked workspace tests and Clippy both with
+and without `--features burn-flex`. Preserve all 15 pinned Python comparisons,
+including exact route and clock checks, and the synthetic ADA interrupted
+restart, quarantine and held-out checks. The coordinator owns governance
+and cursor advancement. Keep device requests explicit and fail closed.

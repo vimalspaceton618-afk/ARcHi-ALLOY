@@ -150,7 +150,7 @@ jobs:
           python - <<'PY'
           import json
           caps = json.load(open("/tmp/alloy-burn-enabled-capabilities.json"))
-          assert {x["name"] for x in caps if x["training"]} == {"cpu-oracle", "burn-flex"}
+          assert {x["name"] for x in caps if x["training"]} == {"cpu-oracle", "burn-flex", "burn-flex-tensor"}
           assert not any(x["training"] for x in caps if x["name"] in ("cuda", "rocm"))
           PY
           burn_cli train-native-packed "${native_args[@]}" --backend burn-flex \
@@ -177,6 +177,45 @@ jobs:
           fi
           test ! -e /tmp/alloy-cpu-upgrade/checkpoint.json
           test ! -e /tmp/alloy-burn-downgrade/checkpoint.json
+      - name: Recover tensor AdamW after a failed governance check and reject optimizer changes
+        run: |
+          args=(--release-dir /tmp/alloy-ada-release --pin "$RELEASE_SHA" --status /tmp/alloy-governance.json)
+          cli() { cargo run --locked --quiet -p alloy-cli --features burn-flex -- "$@"; }
+          tensor() { cli train-native-packed "${args[@]}" --backend burn-flex-tensor "$@"; }
+          export RECOVERY=/tmp/alloy-tensor-recovery/checkpoint.json
+          # Simulate loss of the governance verifier after the first publication.
+          cat > /tmp/alloy-interrupt <<'SH'
+          #!/bin/sh
+          if test -f "$RECOVERY"; then exit 73; fi
+          exec python3 "$@"
+          SH
+          chmod +x /tmp/alloy-interrupt
+          if tensor --steps 4 --checkpoint-every 1 --out "$(dirname "$RECOVERY")" --python /tmp/alloy-interrupt; then
+            echo "Verifier outage was ignored"
+            exit 1
+          fi
+          python - <<'PY'
+          import json, os
+          with open(os.environ["RECOVERY"]) as f:
+              envelope = json.load(f)
+          assert envelope["format"] == "alloy-cpu-checkpoint-v5"
+          state = json.loads(envelope["payload_json"])
+          assert state["processed_sequences"] == state["optimizer"]["step"] == 1
+          assert state["training_backend"] == "burn-flex-cpu-f32-tensor-adamw"
+          PY
+          tensor --steps 4 --resume "$RECOVERY" --out "$(dirname "$RECOVERY")"
+          tensor --steps 4 --out /tmp/alloy-tensor-full
+          cmp "$RECOVERY" /tmp/alloy-tensor-full/checkpoint.json
+          cli eval-native-packed "${args[@]}" --checkpoint "$RECOVERY" --split validation
+          for backend in cpu-oracle burn-flex; do
+            if cli train-native-packed "${args[@]}" --backend "$backend" --steps 5 --resume "$RECOVERY" --out /tmp/alloy-wrong; then
+              exit 1
+            fi
+          done
+          if tensor --steps 5 --resume /tmp/alloy-burn-full/checkpoint.json --out /tmp/alloy-wrong; then
+            exit 1
+          fi
+          test ! -e /tmp/alloy-wrong/checkpoint.json
       - name: Explicit training backend selection is fail closed
         run: |
           cargo run --locked --quiet -p alloy-cli -- backend-capabilities > /tmp/alloy-capabilities.json
@@ -185,9 +224,9 @@ jobs:
           with open("/tmp/alloy-capabilities.json", encoding="utf-8") as f:
               capabilities = json.load(f)
           assert {b["name"] for b in capabilities if b["training"]} == {"cpu-oracle"}
-          assert all(not b["training"] for b in capabilities if b["name"] in {"cuda", "rocm", "burn-flex"})
+          assert all(not b["training"] for b in capabilities if b["name"] in {"cuda", "rocm", "burn-flex", "burn-flex-tensor"})
           PY
-          for backend in cuda rocm burn-flex auto; do
+          for backend in cuda rocm burn-flex burn-flex-tensor auto; do
             if cargo run --locked --quiet -p alloy-cli -- train-native-packed \
                 --release-dir /tmp/alloy-ada-release --pin "$RELEASE_SHA" \
                 --status /tmp/alloy-governance.json --backend "$backend" \
@@ -218,6 +257,12 @@ jobs:
               --status /tmp/alloy-governance.json --steps 11 --out /tmp/alloy-quarantined \
               --resume /tmp/alloy-native-full/checkpoint.json; then
             echo "ERROR: native resume accepted a quarantined release"
+            exit 1
+          fi
+          if cargo run --locked --quiet -p alloy-cli --features burn-flex -- train-native-packed \
+              --release-dir /tmp/alloy-ada-release --pin "$RELEASE_SHA" --status /tmp/alloy-governance.json \
+              --backend burn-flex-tensor --steps 5 --out /tmp/alloy-quarantined \
+              --resume /tmp/alloy-tensor-full/checkpoint.json; then
             exit 1
           fi
           test ! -e /tmp/alloy-quarantined/checkpoint.json
@@ -271,10 +316,34 @@ jobs:
           python - <<'PY'
           import json
           p = json.load(open("/tmp/alloy-burn-tars-python.json", encoding="utf-8"))
-          assert p["passed"] and p["checked_cases"] >= 3
+          assert p["passed"] and p["checked_cases"] == 4 and p["checked_steps"] == 15
           assert p["all_expert_presence_match"]
-          assert not p["training_backend_enabled"]
+          assert p["all_routes_match"] and p["all_clocks_match"] and p["optimizer"] == "tensor-adamw-f32"
           PY
+          # A later optimizer error must fail even if every first step matches.
+          python - <<'PY'
+          import json
+          with open("/tmp/alloy-tars-reference.json") as f:
+              trace = json.load(f)
+          trace["cases"][-1]["steps"][-1]["after_adamw"][0] += 1.0
+          with open("/tmp/alloy-bad-trace.json", "w") as f:
+              json.dump(trace, f)
+          PY
+          if cargo run --locked --quiet -p alloy-cli --features burn-flex -- burn-tars-parity --fixture /tmp/alloy-bad-trace.json > /tmp/alloy-rejected-trace.json; then
+            exit 1
+          fi
+          python - <<'PY'
+          import json
+          with open("/tmp/alloy-rejected-trace.json") as f:
+              rejected = json.load(f)
+          assert not rejected["passed"] and rejected["max_weight_abs"] > 0.9
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: burn-python-parity
+          path: /tmp/alloy-burn-tars-python.json
+          if-no-files-found: error
 
   burn-flex-cpu:
     runs-on: ubuntu-latest
@@ -297,9 +366,9 @@ jobs:
           toolchain: "1.100.0"
           components: rustfmt, clippy
       - name: Build and test opt-in Burn Flex CPU gradient probe
-        run: cargo test --locked -p alloy-backend --features burn-flex
+        run: cargo test --locked --workspace --all-targets --features burn-flex
       - name: Lint opt-in Burn backend
-        run: cargo clippy --locked -p alloy-backend --all-targets --features burn-flex -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --features burn-flex -- -D warnings
       - name: Run native Burn Flex TARS forward/backward parity against Rust oracle
         run: |
           cargo run --locked --quiet -p alloy-cli --features burn-flex -- burn-tars-parity             > /tmp/alloy-burn-tars-oracle.json
@@ -307,7 +376,7 @@ jobs:
           import json
           r = json.load(open("/tmp/alloy-burn-tars-oracle.json", encoding="utf-8"))
           assert r["passed"] and r["selected_expert_presence_equal"]
-          assert not r["training_backend_enabled"]
+          assert not r["optimizer_executed"]
           PY
       - name: Run Burn Flex diagnostics with explicit device selection
         run: |

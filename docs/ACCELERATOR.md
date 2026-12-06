@@ -8,27 +8,55 @@ accelerator extension should live in a separate repository and consume a
 versioned public contract. The public parity and ingestion tests must run with
 synthetic inputs and open dependencies.
 
-## v0.5 implemented interface
+## v0.8 CPU evidence
 
-The public `alloy-backend` crate provides a `TrainBackend` trait and
-single-step `CpuOracle` training adapter. Its tests compare objective,
-model weights, optimizer moments and per-parameter activity. The native
-Parquet coordinator owns governance and cursor progression, which only
-occurs after a successful backend update.
+Burn 0.22.1 Flex runs FP32 forward, backward and sparse AdamW math. The
+coordinator gathers active parameters into tensors and scatters the results
+back to host arrays each step. Inactive experts keep their weights, moments
+and clocks. An active zero gradient still advances its clock. Bias correction
+uses host-computed per-weight factors. The v5 JSON payload stores FP32 values
+exactly in the shared FP64 containers and rejects missing clocks or values
+that cannot round-trip through FP32. This design does host transfers and
+duplicates work for verification. It provides no GPU throughput estimate.
 
-An opt-in `burn-flex` feature pins Burn 0.22.1 and checks a small
-f32 CPU autodiff graph against ALLOY's independent f64 tape. This is
-**a tensor/autodiff probe only**, not a TARS model implementation. The
-explicit capability inventory reports:
-- CPU oracle: TARS training enabled
-- Burn Flex: CPU probe only
-- NVIDIA CUDA: no verified implementation
-- AMD ROCm: no verified implementation
+Training compares the graph with the FP64 oracle and the tensor optimizer
+with scalar AdamW on the same Burn gradients. An error discards the staged
+update. The native reader owns the cursor and checks governance before each
+checkpoint publication. CI interrupts the verifier after step one, resumes
+from disk and compares the final file against a continuous four-step run.
+Atomic replacement protects the previous file on an interrupted write.
+Power-loss durability and multi-writer coordination remain untested.
 
-The next milestone must port the actual attention and MoE model to Burn
-Flex and verify logits, loss, gradient presence and numerical parity
-against pinned Python and Rust fixtures. Only then should CUDA/ROCm
-feature-gated kernels be introduced and hardware-tested independently.
+### Reproduce the Python comparison
+
+Use Python 3.12, CPU PyTorch 2.6.0, Rust 1.100.0 and the locked workspace.
+Place the pinned [TARS source](https://github.com/vimalspaceton618-afk/ADA/blob/b9f5f2fdc04f9cf096c5361b758c6ab2a636f54f/Next-gen-src/Tars/tars/neural.py)
+at `/tmp/tars-ref/tars/neural.py`. The CI parity job automates this setup.
+
+```sh
+python tools/tars_gate0_reference.py --tars-root /tmp/tars-ref --output /tmp/trace.json
+cargo run --locked -p alloy-cli -- tars-parity --fixture /tmp/trace.json
+cargo run --locked -p alloy-cli --features burn-flex -- burn-tars-parity --fixture /tmp/trace.json
+```
+
+The local v0.8 CPU run replayed 15 updates from four initial models. It
+covered top-2, sparse top-1, an exact two-expert boundary tie and two layers
+with all experts active. Every ordered route, gradient presence bit and
+per-weight clock matched. Each row gives the maximum over all steps.
+
+| Quantity | Observed error | Rejection threshold |
+|---|---:|---:|
+| Logits, absolute | 1.44e-7 | 1e-4 |
+| Objective, absolute | 1.77e-7 | 3e-3 |
+| Gradient, relative L2 | 5.48e-7 | 5e-3 |
+| Weight, absolute | 4.06e-6 | 5e-5 |
+| First moment, absolute | 1.35e-7 | 5e-5 |
+| Second moment, absolute | 1.22e-9 | 5e-7 |
+
+The CI artifact `burn-python-parity` contains the full metrics. The trace
+uses frozen initial weights, dropout zero and the ADA shifted target mask.
+The tie case establishes agreement for that fixture only. More tie shapes,
+source-native labels, initialization and nonzero dropout still need evidence.
 
 ## Proposed boundary
 
@@ -65,29 +93,3 @@ feature-gated kernels be introduced and hardware-tested independently.
    process-group ownership and tested ordering, failure and reshard behavior
    before distributed features. A projected parameter count supplies no
    measured training result.
-
-## v0.6 tiny TARS Burn reference scope
-
-Burn Flex executes the actual small causal attention + MoE tensor graph,
-with Rust f64 oracle and pinned Python first-step parity gates. Sparse expert
-selection is read from the CPU-host router output; unused experts remain
-inactive in the backward graph. Identical top-k ordering at exact ties is not
-proven against PyTorch. A passed f32 reference does not authorize Burn
-optimizer training, checkpoint migration, GPU execution or distributed jobs.
-
-## v0.7 parity-guarded Burn CPU training
-
-The opt-in Burn Flex CPU f32 forward/backward implementation now drives
-ALLOY's existing sparse-aware f64 host AdamW optimizer. Each update must
-pass the independently calculated f64 oracle loss and gradient thresholds
-before weights/moments/cursor can be committed. The governed ADA Parquet
-coordinator remains the only owner of the stream and release authorization.
-
-The version-4 checkpoint envelope protects backend identity, optimizer
-moments, data cursor and source/tokenizer pins. Legacy v1-v3 CPU
-checkpoints remain readable, but switching execution backend during
-resume is explicitly rejected.
-
-No production Burn tensor optimizer, BF16/mixed precision, CUDA/ROCm,
-GPU kernels, or distributed execution has been implemented. Do not
-describe this as GPU-accelerated training.
