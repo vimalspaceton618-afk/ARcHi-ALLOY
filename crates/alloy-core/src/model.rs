@@ -1,11 +1,72 @@
 //! Tiny TARS-like causal self-attention + top-k SwiGLU MoE language model.
 //! Source semantic parity with ADA's Python TARS has NOT yet been established.
-use crate::{error, graph::Tape, Result};
+use crate::{data::Sequence, error, graph::Tape, Result};
 use serde::{Deserialize, Serialize};
 
 /// Matches the current Python TARS NeuralConfig default. A configurable
 /// weight remains a future parity-contract milestone.
 pub const ROUTER_AUX_WEIGHT: f64 = 0.01;
+
+pub type Routes = Vec<Vec<Vec<usize>>>;
+
+/// The load term in TARS is discrete. Compute it over the entire logical
+/// batch before differentiating each independent causal sequence. Workers
+/// must reproduce these routes exactly before their gradients may be summed.
+pub struct BatchObjective {
+    pub routes: Vec<Routes>,
+    counts: Vec<Vec<usize>>,
+    positions: usize,
+    supervised: usize,
+}
+
+impl BatchObjective {
+    pub fn plan(model: &CpuModel, rows: &[Sequence]) -> Result<Self> {
+        model.validate()?;
+        let mut plan = Self {
+            routes: Vec::new(),
+            counts: vec![vec![0; model.config.experts]; model.config.layers],
+            positions: 0,
+            supervised: 0,
+        };
+        for row in rows {
+            if row.loss_mask.len() != row.input.len() {
+                return Err(error("Invalid batch mask"));
+            }
+            let mut routes = Vec::new();
+            // Routing is independent of the target mask, including on a rank
+            // with no supervised targets. This pass never calls backward.
+            model.compute(
+                &row.input,
+                &row.target,
+                &vec![true; row.input.len()],
+                false,
+                None,
+                Some(&mut routes),
+            )?;
+            for (layer, positions) in routes.iter().enumerate() {
+                for &id in positions.iter().flatten() {
+                    plan.counts[layer][id] += 1;
+                }
+            }
+            plan.routes.push(routes);
+            plan.positions += row.input.len();
+            plan.supervised += row.loss_mask.iter().filter(|&&x| x).count();
+        }
+        if plan.supervised == 0 {
+            return Err(error("Global batch has no supervised targets"));
+        }
+        Ok(plan)
+    }
+    pub fn supervised(&self) -> usize {
+        self.supervised
+    }
+    pub fn positions(&self) -> usize {
+        self.positions
+    }
+    pub fn load(&self, layer: usize, expert: usize) -> f64 {
+        self.counts[layer][expert] as f64 / self.counts[layer].iter().sum::<usize>() as f64
+    }
+}
 
 type ObjectiveResult = (f64, f64, Option<Vec<f64>>, Vec<bool>);
 
@@ -243,11 +304,44 @@ impl CpuModel {
         mask: &[bool],
         backward: bool,
     ) -> Result<ObjectiveResult> {
+        self.compute(tokens, targets, mask, backward, None, None)
+    }
+
+    pub fn batch_contribution(
+        &self,
+        row: &Sequence,
+        plan: &BatchObjective,
+    ) -> Result<(f64, Vec<f64>, Vec<bool>)> {
+        if plan.counts.len() != self.config.layers
+            || plan.counts.iter().any(|x| x.len() != self.config.experts)
+        {
+            return Err(error("Batch objective dimensions changed"));
+        }
+        let (_, total, gradients, activity) = self.compute(
+            &row.input,
+            &row.target,
+            &row.loss_mask,
+            true,
+            Some(plan),
+            None,
+        )?;
+        Ok((total, gradients.expect("backward requested"), activity))
+    }
+
+    fn compute(
+        &self,
+        tokens: &[usize],
+        targets: &[usize],
+        mask: &[bool],
+        backward: bool,
+        batch: Option<&BatchObjective>,
+        mut routes: Option<&mut Routes>,
+    ) -> Result<ObjectiveResult> {
         self.validate()?;
         let c = &self.config;
         if tokens.len() != targets.len()
             || mask.len() != tokens.len()
-            || !mask.iter().any(|&active| active)
+            || (batch.is_none() && !mask.iter().any(|&active| active))
             || tokens.is_empty()
             || tokens.len() > c.context
             || tokens
@@ -285,7 +379,10 @@ impl CpuModel {
             }
             hidden.push(state);
         }
-        for layer in &layout.layers {
+        for (layer_id, layer) in layout.layers.iter().enumerate() {
+            if let Some(out) = routes.as_mut() {
+                out.push(Vec::new());
+            }
             let normed = hidden
                 .iter()
                 .map(|row| rms_norm(&mut t, row, &w, layer.norm1))
@@ -349,6 +446,9 @@ impl CpuModel {
                         .then(a.cmp(&b))
                 });
                 selected.truncate(c.top_k);
+                if let Some(out) = routes.as_mut() {
+                    out[layer_id].push(selected.clone());
+                }
                 // Python TARS: softmax over all experts, then normalize the
                 // selected scores. This preserves gradients for top_k > 1.
                 let mut selected_sum = t.leaf(0.0);
@@ -398,8 +498,12 @@ impl CpuModel {
                 for probabilities in &router_importance {
                     importance_sum = t.add(importance_sum, probabilities[expert_idx]);
                 }
-                let mean_importance = t.scale(importance_sum, 1.0 / router_importance.len() as f64);
-                let load = selected_count as f64 / (router_importance.len() * c.top_k) as f64;
+                let positions = batch.map_or(router_importance.len(), BatchObjective::positions);
+                let mean_importance = t.scale(importance_sum, 1.0 / positions as f64);
+                let load = batch.map_or_else(
+                    || selected_count as f64 / (router_importance.len() * c.top_k) as f64,
+                    |b| b.load(layer_id, expert_idx),
+                );
                 let weighted = t.scale(mean_importance, load * c.experts as f64);
                 layer_aux = t.add(layer_aux, weighted);
             }
@@ -439,7 +543,10 @@ impl CpuModel {
             total_loss = t.add(total_loss, ce);
         }
         let active_targets = mask.iter().filter(|&&active| active).count();
-        let avg = t.scale(total_loss, 1.0 / active_targets as f64);
+        let avg = t.scale(
+            total_loss,
+            1.0 / batch.map_or(active_targets, BatchObjective::supervised) as f64,
+        );
         let mean_aux = t.scale(auxiliary_sum, 1.0 / c.layers as f64);
         let scaled_aux = t.scale(mean_aux, ROUTER_AUX_WEIGHT);
         let objective = t.add(avg, scaled_aux);

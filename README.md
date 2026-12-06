@@ -2,14 +2,36 @@
 
 **Adaptive Learning, Orchestration & Yield Engine.** A Rust-first, correctness-led training runtime for [ARcHi's ADA and TARS research](https://github.com/vimalspaceton618-afk/ADA).
 
-## v0.8.0-alpha.1 · Burn Flex tensor AdamW on CPU
+## v0.9.0-alpha.1 · Experimental multi-GPU execution
+
+ALLOY now has a Rust data-parallel executor for **two or more GPUs on one
+host**. Each rank runs the full TARS graph on a different packed row.
+The host sums gradients in rank order. The first GPU applies one sparse
+AdamW update. Version-6 checkpoints bind the ordered device placement.
+
+| Backend | Build feature | Evidence |
+|---|---|---|
+| `dp-cuda` | `multi-cuda` | Compiled, NVIDIA hardware tests pending |
+| `dp-rocm` | `multi-rocm` | Compiled, AMD hardware tests pending |
+| `dp-flex` | `burn-flex` | Concurrent CPU reference, batched Python parity and disk restart |
+
+```bash
+cargo build --locked -p alloy-cli --features multi-cuda
+target/debug/alloy dp-preflight --backend dp-cuda --devices 0,1
+```
+
+For AMD use `multi-rocm` and `dp-rocm`. See the [multi-GPU guide](docs/MULTI_GPU.md)
+for verification, training, restart and limitations. The executor still uses
+host memory for reduction and retains the small reference model limits.
+
+## Existing CPU training paths
 
 ALLOY trains a small causal attention and sparse SwiGLU MoE model on governed
-ADA packed data. The new `burn-flex-tensor` backend runs the graph, gradient
+ADA packed data. The `burn-flex-tensor` backend runs the graph, gradient
 clipping, moment updates and weight updates in Burn Flex FP32. Each step
 must agree with independent FP64 checks before the coordinator advances.
 This is a CPU correctness experiment. The vocabulary limit is 512 and the
-context limit is 32. CUDA, ROCm, BF16 and distributed training remain unavailable.
+context limit is 32. BF16 and multi-node training remain unavailable.
 
 | Native training backend | Optimizer | Checkpoint | Build |
 |---|---|---|---|

@@ -1,7 +1,7 @@
 //! ALLOY training backend contract. Both the audited CPU FP64 oracle and an
 //! opt-in Burn Flex CPU graph with host FP64 or tensor FP32 AdamW are available.
-//! Burn training remains tiny, CPU-only, and parity-guarded on every step;
-//! it does not provide GPU kernels, BF16, or scalable optimizer sharding.
+//! The parallel module adds experimental homogeneous CUDA and ROCm ranks.
+//! All paths retain tiny model limits and independent numerical checks.
 //!
 //! This crate avoids device "auto" choices: no CUDA/ROCm fallback to CPU is
 //! permitted, and GPU availability is never inferred from a crate feature.
@@ -21,6 +21,9 @@ mod burn_training;
 #[cfg(feature = "burn-flex")]
 mod burn_adamw;
 
+#[cfg(feature = "burn-flex")]
+pub mod parallel;
+
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct BackendCapability {
     pub name: &'static str,
@@ -31,8 +34,7 @@ pub struct BackendCapability {
     pub evidence: &'static str,
 }
 
-/// Truthful capability inventory. The Burn CPU probe does not implement
-/// TARS training and must not be presented as a training backend.
+/// Compiled execution paths. Device availability requires a separate preflight.
 pub fn capabilities() -> Vec<BackendCapability> {
     vec![
         BackendCapability {
@@ -60,12 +62,36 @@ pub fn capabilities() -> Vec<BackendCapability> {
             evidence: "Tiny CPU graph and sparse tensor optimizer with FP64 checks and v5 restart",
         },
         BackendCapability {
+            name: "dp-flex",
+            device: "cpu",
+            training: cfg!(feature="burn-flex"),
+            probe: cfg!(feature="burn-flex"),
+            precision: "FP32 ranks / FP64 host sum",
+            evidence: "CPU data-parallel reference, separate from GPU evidence",
+        },
+        BackendCapability {
+            name: "dp-cuda",
+            device: "nvidia-gpu",
+            training: cfg!(feature="multi-cuda"),
+            probe: cfg!(feature="multi-cuda"),
+            precision: "FP32 ranks / FP64 host sum",
+            evidence: "Experimental compiled path only. Requires two or more visible CUDA devices and hardware validation",
+        },
+        BackendCapability {
+            name: "dp-rocm",
+            device: "amd-gpu",
+            training: cfg!(feature="multi-rocm"),
+            probe: cfg!(feature="multi-rocm"),
+            precision: "FP32 ranks / FP64 host sum",
+            evidence: "Experimental compiled path only. Requires two or more visible ROCm devices and hardware validation",
+        },
+        BackendCapability {
             name: "cuda",
             device: "nvidia-gpu",
             training: false,
             probe: false,
             precision: "unverified",
-            evidence: "No CUDA training, kernels or GPU validation",
+            evidence: "Standalone CUDA disabled. Use dp-cuda for experimental multi-device execution",
         },
         BackendCapability {
             name: "rocm",
@@ -73,7 +99,7 @@ pub fn capabilities() -> Vec<BackendCapability> {
             training: false,
             probe: false,
             precision: "unverified",
-            evidence: "No ROCm training, kernels or GPU validation",
+            evidence: "Standalone ROCm disabled. Use dp-rocm for experimental multi-device execution",
         },
     ]
 }
@@ -250,6 +276,7 @@ mod tests {
             tokenizer_sha256: None,
             export_manifest_sha256: None,
             native_cursor: None,
+            data_parallel: None,
             training_backend: None,
         }
     }
@@ -265,7 +292,9 @@ mod tests {
         #[cfg(feature = "burn-flex")]
         assert!(select_training_backend("burn-flex").is_ok());
         let capabilities = capabilities();
-        let expected = if cfg!(feature = "burn-flex") { 3 } else { 1 };
+        let expected = if cfg!(feature = "burn-flex") { 4 } else { 1 }
+            + usize::from(cfg!(feature = "multi-cuda"))
+            + usize::from(cfg!(feature = "multi-rocm"));
         assert_eq!(capabilities.iter().filter(|b| b.training).count(), expected);
         assert!(!capabilities.iter().any(|b| b.name == "cuda" && b.probe));
     }

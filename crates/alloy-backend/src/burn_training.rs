@@ -140,6 +140,7 @@ mod tests {
             tokenizer_sha256: Some("b".repeat(64)),
             export_manifest_sha256: None,
             native_cursor: Some(Cursor::default()),
+            data_parallel: None,
             training_backend: Some("burn-flex-cpu-f32".to_owned()),
         }
     }

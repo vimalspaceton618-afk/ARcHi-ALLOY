@@ -451,7 +451,7 @@ fn run_burn_tars_parity(_args: &[String]) -> Result<()> {
 
 fn usage() {
     println!(
-        r#"ARcHi ALLOY-RS v{} CPU research training runtime
+        r#"ARcHi ALLOY-RS v{} research training runtime
 Commands:
   alloy demo [--steps 3] [--out alloy-run] [--resume CHECKPOINT]
   alloy train --export PRIVATE_DIR --pin SHA64 --governance-reviewed --experimental-byte-adapter [--steps 3] [--out DIR] [--resume CHECKPOINT]
@@ -460,20 +460,23 @@ Commands:
   alloy inspect --checkpoint FILE
   alloy plan [--gpus 256 --tp 2 --pp 8 --dp 16 --ep 8]
   alloy backend-capabilities
+  alloy dp-preflight --backend dp-cuda|dp-rocm|dp-flex --devices 0,1
+  alloy dp-parity --backend dp-cuda|dp-rocm|dp-flex --devices 0,1 --fixture PYTHON_TRACE_JSON
   alloy burn-flex-probe             (requires --features burn-flex)
   alloy burn-tars-parity [--fixture PYTHON_TRACE_JSON]  (Burn Flex tiny TARS forward/backward reference)
-  Native backends: cpu-oracle (default), burn-flex and burn-flex-tensor (require --features burn-flex)
+  Native backends: cpu-oracle (default), burn-flex, burn-flex-tensor, dp-flex, dp-cuda, dp-rocm.
+  Parallel runs require --devices with at least two distinct ordinals.
   alloy tars-parity --fixture PINNED_PYTHON_TARS_JSON
   alloy packed-inspect --export DIR --pin ADA_SHA --export-sha EXPORT_SHA --status REGISTRY [--split train|validation|test]
   alloy train-packed --export DIR --pin ADA_SHA --export-sha EXPORT_SHA --status REGISTRY [--steps 1] [--out DIR] [--resume FILE]
   alloy eval-packed --checkpoint FILE --export DIR --pin ADA_SHA --export-sha EXPORT_SHA --status REGISTRY [--split validation|test]
   alloy native-packed-inspect --release-dir DIR --pin ADA_SHA --status REGISTRY
-  alloy train-native-packed --release-dir DIR --pin ADA_SHA --status REGISTRY [--backend NAME] [--steps 1] [--checkpoint-every N] [--out DIR] [--resume FILE]
+  alloy train-native-packed --release-dir DIR --pin ADA_SHA --status REGISTRY [--backend NAME] [--devices 0,1] [--steps 1] [--checkpoint-every N] [--out DIR] [--resume FILE]
   alloy eval-native-packed --release-dir DIR --pin ADA_SHA --status REGISTRY --checkpoint FILE [--split validation|test]
   (On Windows use --python python; Linux defaults to python3)
 
-Native training preserves ADA BPE IDs and masks. CUDA, ROCm, BF16 and
-distributed execution remain unavailable."#,
+Native training preserves ADA BPE IDs and masks. Experimental single-host GPU
+ranks require multi-cuda or multi-rocm. dp-flex is a CPU test using burn-flex."#,
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -499,12 +502,15 @@ fn run() -> Result<()> {
                     "corpus_sha256":state.training_source_sha256,
                     "release_sha256":state.release_manifest_sha256,
                     "training_backend":state.training_backend.as_deref().unwrap_or("cpu-oracle"),
+                    "data_parallel":state.data_parallel,"processed_sequences":state.processed_sequences,
                     "checkpoint_verified":true
                 })
             );
             Ok(())
         }
         "plan" => run_plan(&args),
+        "dp-preflight" => native_packed::preflight(&args),
+        "dp-parity" => native_packed::parity(&args),
         "backend-capabilities" => {
             println!(
                 "{}",

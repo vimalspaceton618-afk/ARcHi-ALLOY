@@ -8,6 +8,8 @@ description = "Explicit, fail-closed ALLOY training backend contract and opt-in 
 
 [features]
 default = []
+multi-cuda = ["burn-flex", "burn/cuda"]
+multi-rocm = ["burn-flex", "burn/rocm"]
 burn-flex = ["dep:burn"]
 
 [dependencies]

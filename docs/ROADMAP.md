@@ -29,7 +29,17 @@
 - Tiny FP64 Rust model trains with masked cross-entropy; production 32768-vocab data is intentionally rejected.
 - End-to-end fixture CI required to mark this stage verified.
 
-## Stage 1: native reader and single-device backend (partly implemented)
+## v0.9 single-host data parallelism
+
+The [multi-GPU executor](MULTI_GPU.md) uses concurrent replicas, global
+TARS normalization, host reduction and one optimizer owner. CPU tests cover
+two and four ranks, worker failure and fixed-layout restart. CUDA and ROCm
+are opt-in experimental builds. Run the two-device parity and recovery
+suite separately on each vendor before performance work. The next scaling
+step is device-resident reduction and persistent replicas, with the current
+host sum retained as a numerical reference.
+
+## Stage 1: native reader and accelerator validation
 - **Implemented:** The native packed reader streams governed ADA v0.4 Parquet shards, preserving
   token IDs, packed loss masks and shard/row-group/row/epoch restart state.
 - See [accelerator evidence gates](ACCELERATOR.md) for the proposed backend
@@ -37,10 +47,10 @@
 - **Implemented as a small probe:** a version-pinned Burn 0.22.1 Flex CPU
   tensor-autodiff check and an explicit fail-closed backend contract.
 - **Not implemented:** production-size TARS on CubeCL,
-  any NVIDIA/AMD GPU training or device-specific performance validation.
+  device-specific performance validation or production GPU training.
 - Reproduce Python TARS's exact token IDs, learned positional embedding, RMSNorm epsilon, dropout, routing normalization, auxiliary loss, weight initialization, loss masking and optimizer update.
 - Publish logits/gradients/1-step optimizer checkpoints alongside parameter-diff tolerance metrics.
-- NVIDIA and AMD single-accelerator training with BF16 compute + FP32-sensitive accumulation.
+- NVIDIA and AMD multi-accelerator training with BF16 compute + FP32-sensitive accumulation.
 - Block progression if BF16/FP32 numerical loss is unstable or inference/training mask semantics differ.
 
 ## v0.8 Burn Flex tensor AdamW and recovery
@@ -50,8 +60,8 @@
   verifier failure. Existing v1 through v4 formats keep their original paths.
 - Compare ordered routes, logits, losses, gradients, weights, moments and
   clocks across all 15 pinned updates. See [results](ACCELERATOR.md).
-- Next, expand source initialization, dropout and tie coverage. Keep CUDA
-  and ROCm disabled until each passes its own hardware and recovery tests.
+- Next, expand source initialization, dropout and tie coverage. Keep GPU
+  paths experimental until each passes its own hardware and recovery tests.
 
 ## v0.7: Burn Flex CPU training and restart — IMPLEMENTED
 
@@ -64,7 +74,7 @@
   held-out evaluation, and fail-closed backend switching.
 - This backend retains host FP64 optimizer state for compatibility.
 
-## Stage 2: distributed runtime — NOT IMPLEMENTED
+## Stage 2: remaining distributed work
 - Rust collective abstraction with tested NCCL and RCCL bindings, no mixed-vendor all-to-all claims.
 - Deterministic process-group construction, all-gather, reduce-scatter, all-reduce, all-to-all, expert zero-token cases.
 - Implement TP, EP, DP/FSDP and pipeline scheduling only after individually passing tests.
@@ -82,4 +92,5 @@
 Verified Adaptive Distributed Execution: trace a formal collective schedule, compare measured memory/traffic, reconfigure only at safe checkpoint boundaries, and test continuity. Adaptive scheduling is prior art; scientifically novel claims require comparisons and independent assessment.
 
 ## Accuracy boundaries
-This code is a **CPU TARS-like oracle**. It does not claim the original ADA/TARS code is copied, faithfully ported, or numerically matched. FP64 CPU math is intentionally different from proposed BF16/FP32 GPU training. All GPU features must remain marked as prospective until tests actually execute.
+The FP64 CPU oracle checks small frozen cases. GPU builds still require
+independent hardware validation. No large-scale training result is claimed.

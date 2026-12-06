@@ -2,14 +2,13 @@
 //! with causal multi-head attention, RMSNorm, tied embeddings, top-K routed
 //! SwiGLU experts, masked LM loss and differentiable router load-balancing.
 //!
-//! This is a CPU f32 graph for source-equivalence verification. It is not
-//! enabled for production optimizer steps, GPUs, BF16 or distributed training.
+//! The same FP32 graph serves Flex and experimental multi-device workers.
 //! Model weights are imported from the ALLOY source-ordered flat f64 fixture.
 //! The tensor graph and its gradients are computed by Burn, not ALLOY's tape.
 
 use alloy_core::{
     error,
-    model::{CpuModel, ModelConfig, ROUTER_AUX_WEIGHT},
+    model::{BatchObjective, CpuModel, ModelConfig, ROUTER_AUX_WEIGHT},
     Result,
 };
 use burn::tensor::{activation, Device, Tensor, TensorData};
@@ -269,6 +268,26 @@ pub fn forward_backward(
     targets: &[usize],
     loss_mask: &[bool],
 ) -> Result<BurnTarsResult> {
+    execute(
+        model,
+        input,
+        targets,
+        loss_mask,
+        Device::flex(),
+        "burn-flex-cpu-f32",
+        None,
+    )
+}
+
+pub(crate) fn execute(
+    model: &CpuModel,
+    input: &[usize],
+    targets: &[usize],
+    loss_mask: &[bool],
+    device: Device,
+    label: &'static str,
+    batch: Option<&BatchObjective>,
+) -> Result<BurnTarsResult> {
     model.validate()?;
     let c = &model.config;
     let n = input.len();
@@ -276,7 +295,7 @@ pub fn forward_backward(
         || n > c.context
         || n != targets.len()
         || n != loss_mask.len()
-        || !loss_mask.iter().any(|&enabled| enabled)
+        || (batch.is_none() && !loss_mask.iter().any(|&enabled| enabled))
         || input
             .iter()
             .chain(targets.iter())
@@ -284,7 +303,7 @@ pub fn forward_backward(
     {
         return Err(error("Invalid tiny TARS Burn tokens, targets or mask"));
     }
-    let device = Device::flex().autodiff();
+    let device = device.autodiff();
     let parameters = SourceWeights::create(model, &device)?;
     let mut rows = Vec::with_capacity(n);
     for (position, &token_id) in input.iter().enumerate() {
@@ -355,10 +374,13 @@ pub fn forward_backward(
             new_rows.push(output);
         }
         hidden = hidden + Tensor::cat(new_rows, 0);
-        let importance = probs.sum_dim(0) / n as f32;
+        let importance = probs.sum_dim(0) / batch.map_or(n, BatchObjective::positions) as f32;
         let mut layer_aux = Tensor::<2>::zeros([1, 1], &device);
         for (expert_id, &count) in counts.iter().enumerate() {
-            let mean_load = count as f32 / (n * c.top_k) as f32;
+            let mean_load = batch.map_or_else(
+                || count as f32 / (n * c.top_k) as f32,
+                |b| b.load(routes.len(), expert_id) as f32,
+            );
             layer_aux = layer_aux
                 + importance.clone().slice([0..1, expert_id..expert_id + 1])
                     * (c.experts as f32 * mean_load);
@@ -381,7 +403,11 @@ pub fn forward_backward(
             active_count += 1;
         }
     }
-    let lm = lm / active_count as f32;
+    if active_count == 0 {
+        // Keep present zero gradients distinct from absent expert gradients.
+        lm = log_probs.sum_dim(0).sum_dim(1) * 0.0;
+    }
+    let lm = lm / batch.map_or(active_count, BatchObjective::supervised) as f32;
     let mut aux = Tensor::<2>::zeros([1, 1], &device);
     for layer_aux in auxiliary_layers {
         aux = aux + layer_aux;
@@ -397,7 +423,7 @@ pub fn forward_backward(
     let grads = total.sum().backward();
     let (gradients, present) = parameters.flatten_grads(&grads)?;
     Ok(BurnTarsResult {
-        device: "burn-flex-cpu-f32",
+        device: label,
         language_loss,
         router_aux_loss,
         total_loss,
@@ -508,7 +534,7 @@ struct PythonStep {
     present: Vec<bool>,
 }
 
-fn max_error(actual: &[f64], expected: &[f64]) -> Result<f64> {
+pub(crate) fn max_error(actual: &[f64], expected: &[f64]) -> Result<f64> {
     if actual.len() != expected.len() || actual.is_empty() {
         return Err(error("Python trace tensor shape mismatch"));
     }

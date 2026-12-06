@@ -1,12 +1,8 @@
 # Burn/CubeCL backend evidence gates
 
-The public ALLOY CPU workspace owns the TARS numerical oracle, immutable ADA
-packed reader, and checkpoint compatibility fixtures. A future accelerator
-crate should use an opt-in Cargo feature, keep Burn/CubeCL out of the default
-build and return an explicit error for an unavailable device. Any private
-accelerator extension should live in a separate repository and consume a
-versioned public contract. The public parity and ingestion tests must run with
-synthetic inputs and open dependencies.
+See the [v0.9 multi-GPU guide](MULTI_GPU.md) for the experimental
+single-host executor, exact commands and remaining hardware checks.
+The CPU oracle remains the reference. GPU features are opt-in.
 
 ## v0.8 CPU evidence
 
@@ -74,7 +70,7 @@ source-native labels, initialization and nonzero dropout still need evidence.
   selected Burn/CubeCL versions and toolchains when that adapter can compile and
   run in CPU CI.
 
-## Evidence required before enabling devices
+## Evidence required before claiming hardware support
 
 1. **CPU numerical comparison.** Verify forward logits, masked language and
    routing loss, gradients, sparse optimizer activity, moments, and disk
@@ -82,7 +78,7 @@ source-native labels, initialization and nonzero dropout still need evidence.
    traces use frozen weights, dropout zero, and a defined two-expert tie case.
    Expand initialization, dropout and additional routing boundaries before
    treating the adapter as interchangeable with the source.
-2. **Single device.** On explicitly authorized hardware, record exact device,
+2. **Multi-device runs.** On explicitly authorized hardware, record exact device,
    driver, toolchain, commit, model, precision and tolerance. Run the CPU
    comparisons on each vendor independently and demonstrate failure-injected
    checkpoint recovery. Publish CUDA and ROCm results independently after those

@@ -111,6 +111,7 @@ fn check_case(case: Case, path: &Path) -> Result<()> {
         tokenizer_sha256: None,
         export_manifest_sha256: None,
         native_cursor: None,
+        data_parallel: None,
         training_backend: None,
     };
     println!(
