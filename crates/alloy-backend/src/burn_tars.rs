@@ -175,6 +175,9 @@ impl SourceWeights {
         let mut presence = Vec::with_capacity(values.capacity());
         for (tensor, &count) in self.tensors.iter().zip(self.lengths.iter()) {
             if let Some(gradient) = tensor.grad(grads) {
+                if gradient.device() != tensor.device() {
+                    return Err(error("Burn gradient left its parameter device"));
+                }
                 let data = gradient
                     .to_data()
                     .try_to_vec::<f32>()
@@ -390,6 +393,9 @@ pub(crate) fn execute(
     }
     let normalized = rmsnorm(hidden, &parameters, parameters.final_norm);
     let logits = normalized.matmul(parameters.get(parameters.token).transpose());
+    if logits.device() != device {
+        return Err(error("TARS logits were computed on an unexpected device"));
+    }
     let logits_data = read_values(&logits)?;
     let log_probs = activation::log_softmax(logits, 1);
     let mut lm = Tensor::<2>::zeros([1, 1], &device);

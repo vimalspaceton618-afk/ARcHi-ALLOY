@@ -2,7 +2,22 @@
 
 **Adaptive Learning, Orchestration & Yield Engine.** A Rust-first, correctness-led training runtime for [ARcHi's ADA and TARS research](https://github.com/vimalspaceton618-afk/ADA).
 
-## v0.10.0-alpha.1 · Gradient accumulation and verified restart
+## v0.11.0-alpha.1 · Two-device validation
+
+Run the [pair validation suite](docs/MULTI_GPU.md#run-the-pair-validation-suite)
+on Linux with a synthetic ADA release and pinned Python TARS reference.
+
+```bash
+bash tools/validate_pair.sh dp-flex 0,1 > /tmp/alloy-pair-cpu.json
+```
+
+For two physical GPUs, choose `dp-cuda` or `dp-rocm` explicitly. The suite
+repeats four optimizer steps, swaps the optimizer owner in a fresh run and
+compares interrupted recovery against uninterrupted training. It checks
+one and two accumulation rounds. CPU evidence covers logical workers only.
+Physical GPU results are pending for both vendors.
+
+## Gradient accumulation and verified restart
 
 Two ranks can process four packed rows in two rounds before a single sparse
 AdamW update. Set `--accumulation-steps 2` on a `dp-*` backend. The model

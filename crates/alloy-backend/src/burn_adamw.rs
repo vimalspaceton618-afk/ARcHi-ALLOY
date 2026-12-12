@@ -69,6 +69,9 @@ pub(crate) fn update_on(
     let v_hat = v.clone() / correction(opt.beta2);
     let w = gather(&model.weights) * (1.0 - opt.lr * opt.weight_decay) as f32
         - m_hat * opt.lr as f32 / (v_hat.sqrt() + opt.eps as f32);
+    if w.device() != device || m.device() != device || v.device() != device {
+        return Err(error("AdamW output left the optimizer device"));
+    }
     let (weights, first, second) = (read(w)?, read(m)?, read(v)?);
     for (j, &i) in ids.iter().enumerate() {
         if !close(weights[j].into(), reference.weights[i], 2e-6)

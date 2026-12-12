@@ -44,6 +44,38 @@ fn label(fabric: Fabric) -> &'static str {
     }
 }
 
+#[cfg(any(feature = "multi-cuda", feature = "multi-rocm"))]
+fn gpu_identity(d: &Device) -> Result<(String, String)> {
+    let identity = d
+        .identity()
+        .ok_or_else(|| error("Runtime did not identify the GPU"))?;
+    let physical = identity
+        .physical
+        .ok_or_else(|| error("Missing physical GPU identity"))?;
+    let address = physical
+        .pci_address
+        .map(|x| format!("pci:{x:?}"))
+        .or_else(|| physical.luid.map(|x| format!("luid:{x:?}")))
+        .ok_or_else(|| {
+            error("Cannot distinguish GPU ranks without a PCI address or adapter LUID")
+        })?;
+    Ok((
+        format!("{} {} {}", identity.name, identity.fingerprint, address),
+        address,
+    ))
+}
+
+// Recheck placement inside worker threads and on the optimizer path.
+// A changed runtime mapping must fail before committing an update.
+fn bound_device(plan: &DataParallel, rank: usize) -> Result<Device> {
+    let d = device(plan.fabric, plan.devices[rank])?;
+    #[cfg(any(feature = "multi-cuda", feature = "multi-rocm"))]
+    if plan.fabric != Fabric::Flex && gpu_identity(&d)?.0 != plan.hardware[rank] {
+        return Err(error(format!("Physical device changed at rank {rank}")));
+    }
+    Ok(d)
+}
+
 /// Never infer hardware availability from a Cargo feature. Force computation
 /// and a blocking read on every requested device before opening a run.
 pub fn preflight(plan: &DataParallel) -> Result<DataParallel> {
@@ -73,26 +105,11 @@ pub fn preflight(plan: &DataParallel) -> Result<DataParallel> {
             let d = device(plan.fabric, id)?;
             #[cfg(any(feature = "multi-cuda", feature = "multi-rocm"))]
             if plan.fabric != Fabric::Flex {
-                let identity = d
-                    .identity()
-                    .ok_or_else(|| error("Runtime did not identify the GPU"))?;
-                let physical = identity
-                    .physical
-                    .ok_or_else(|| error("Missing physical GPU identity"))?;
-                let address = physical
-                    .pci_address
-                    .map(|x| format!("pci:{x:?}"))
-                    .or_else(|| physical.luid.map(|x| format!("luid:{x:?}")))
-                    .ok_or_else(|| {
-                        error("Cannot distinguish GPU ranks without a PCI address or adapter LUID")
-                    })?;
+                let (hardware, address) = gpu_identity(&d)?;
                 if !addresses.insert(address.clone()) {
                     return Err(error("Multiple ranks resolve to the same physical GPU"));
                 }
-                bound.hardware.push(format!(
-                    "{} {} {}",
-                    identity.name, identity.fingerprint, address
-                ));
+                bound.hardware.push(hardware);
             }
             let x = Tensor::<1>::from_floats([2.0_f32, 3.0], &d);
             let values = (x.clone() * x)
@@ -185,7 +202,7 @@ fn replica(
         &row.input,
         &row.target,
         &row.loss_mask,
-        device(plan.fabric, plan.devices[rank])?,
+        bound_device(plan, rank)?,
         label(plan.fabric),
         Some(objective),
     )
@@ -291,7 +308,7 @@ where
             optimizer,
             &gradients,
             &present,
-            device(plan.fabric, plan.devices[0])?,
+            bound_device(plan, 0)?,
         )
     }))
     .map_err(|_| error("Rank zero optimizer failed"))??;
@@ -368,6 +385,7 @@ pub fn parity(plan: &DataParallel, fixture: serde_json::Value) -> Result<serde_j
     model.validate()?;
     let mut opt = AdamW::new(model.weights.len(), 0.005)?;
     let mut maxima = [0.0_f64; 6];
+    let mut step_digests = Vec::with_capacity(trace.steps.len());
     for step in trace.steps {
         if step.input.len() != size || step.target.len() != size || step.mask.len() != size {
             return Err(error("Invalid Python batch size"));
@@ -425,9 +443,21 @@ pub fn parity(plan: &DataParallel, fixture: serde_json::Value) -> Result<serde_j
             }
             *max = max.max(err);
         }
+        // Compare the complete numerical trajectory across independent processes.
+        // Never export the weights, gradients, or optimizer tensors in the report.
+        let bytes = serde_json::to_vec(&(
+            &result.report,
+            &result.gradients,
+            &result.present,
+            &routes,
+            &model.weights,
+            &opt,
+        ))?;
+        step_digests.push(alloy_core::data::sha256(&bytes));
     }
     Ok(
         serde_json::json!({"passed":true,"placement":plan,"steps":opt.step,"routes_activity_and_clocks_match":true,
+        "step_sha256":step_digests, "optimizer_device":plan.devices[0],
         "max_absolute_error":{"objective":maxima[0],"norm":maxima[1],"gradient":maxima[2],"weight":maxima[3],"first":maxima[4],"second":maxima[5]}}),
     )
 }
