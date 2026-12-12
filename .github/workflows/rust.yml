@@ -271,6 +271,28 @@ jobs:
             exit 1
           fi
           test ! -e /tmp/alloy-noop/checkpoint.json
+      - name: Verify the two-device validation runner on CPU
+        run: |
+          python tools/test_validate_pair.py
+          bash tools/validate_pair.sh dp-flex 2,0 > /tmp/alloy-pair-cpu.json
+          python - <<'PY'
+          import json, subprocess
+          with open("/tmp/alloy-pair-cpu.json") as f:
+              report = json.load(f)
+          assert report["passed"] and report["evidence"] == "cpu-reference"
+          assert report["source_commit"] == subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          assert [run["preflight"]["rows_per_update"] for run in report["runs"]] == [2, 4]
+          for run in report["runs"]:
+              assert run["verifier_interrupted"] and run["restart_exact"] and run["repeat_exact"]
+              assert run["reverse_parity"]["optimizer_device"] == 0
+              assert run["python_parity"]["optimizer_device"] == 2
+              assert run["reverse_bitwise_equal"] and run["validation_tokens"] > 0
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pair-validation-cpu
+          path: /tmp/alloy-pair-cpu.json
+          if-no-files-found: error
       - name: Explicit training backend selection is fail closed
         run: |
           cargo run --locked --quiet -p alloy-cli -- backend-capabilities > /tmp/alloy-capabilities.json

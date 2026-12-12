@@ -1,4 +1,4 @@
-# ALLOY v0.10 single-host data parallelism
+# ALLOY v0.11 single-host data parallelism
 
 The experimental Rust executor runs one full FP32 TARS replica per selected
 device. Use at least two NVIDIA GPUs **or** at least two AMD GPUs on the same
@@ -10,6 +10,55 @@ available for this implementation run. The numerical and recovery results
 below were measured with concurrent Burn Flex CPU workers. GPU parity,
 repeatability, speed, memory use and driver compatibility are open questions.
 The reference limits remain 512 vocabulary entries and 32 context positions.
+
+## Run the pair validation suite
+
+On Linux, use Rust 1.100.0, Python 3.12 with venv, Git, curl, coreutils and
+the selected vendor runtime. Run one command from the repository root on
+a host with the corresponding hardware. The script never provisions a host.
+
+```bash
+# Two visible NVIDIA devices
+bash tools/validate_pair.sh dp-cuda 0,1 > /tmp/alloy-pair-cuda.json
+
+# Two visible AMD devices
+bash tools/validate_pair.sh dp-rocm 0,1 > /tmp/alloy-pair-rocm.json
+
+# Two logical CPU workers
+bash tools/validate_pair.sh dp-flex 0,1 > /tmp/alloy-pair-cpu.json
+```
+
+The script builds the locked debug binary and checks device availability
+before downloading reference data. The temporary Python environment uses
+CPU PyTorch 2.6.0 for the independent reference. It fetches the pinned TARS
+module, checks the source SHA-256 and generates a synthetic release with the
+pinned ADA-Datasets producer. No user corpus or existing checkpoint is needed.
+Each ALLOY invocation has a 600-second timeout. Diagnostics go to stderr.
+
+For each of one and two accumulation rounds the suite performs these checks.
+
+1. Verify two distinct ordinals, including separate physical identities for
+   GPUs. Workers recheck the mapping before each forward pass and AdamW update.
+   Tensor checks cover logits, gradients, weights and optimizer moments.
+2. Run four batched Python comparisons twice in fresh ALLOY processes. Require
+   matching step digests over losses, gradients, routes, activity, weights,
+   moments and clocks. A failure at any step stops the run.
+3. Reverse the device order in a fresh parity run so both devices exercise
+   the optimizer. Apply the same Python tolerances. The report records whether
+   the reversed run is bitwise equal separately from the required same-order
+   repeatability check.
+4. Interrupt the governance verifier after the first publication. Resume with
+   the real verifier and compare checkpoint bytes with a continuous four-step
+   run. Reject reordered placement, changed accumulation and rehashed stale
+   cursors. Evaluate the validation split on the CPU oracle.
+
+Accept only a zero exit and a complete `alloy-pair-v1` JSON report. Check
+`evidence`, `backend`, `source_commit`, `modified_checkout` and the hardware
+list before sharing results. Use a clean checkout and save the driver version
+separately if the host does not expose it. Review the device details before
+publication. The output includes hashes and numerical errors without the
+underlying training tensors. A pass applies only to this tiny workload,
+device pair and software stack. Timings include startup and governance.
 
 ## Build and select the ranks
 

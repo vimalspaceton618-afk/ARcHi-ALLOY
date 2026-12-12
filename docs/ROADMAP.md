@@ -29,6 +29,16 @@
 - Tiny FP64 Rust model trains with masked cross-entropy; production 32768-vocab data is intentionally rejected.
 - End-to-end fixture CI required to mark this stage verified.
 
+## v0.11 device validation
+
+- [Pair validation](MULTI_GPU.md#run-the-pair-validation-suite) checks device
+  placement, four-step repeatability, both optimizer owners and interrupted
+  recovery for one and two rounds. CI publishes a CPU reference report.
+- Physical verification remains open. Retain separate clean-checkout reports
+  for two NVIDIA cards and two AMD cards with their driver versions. Confirm
+  the selected hardware and repeat each run before optimizing collectives.
+  A passing CPU report or successful GPU build cannot close this milestone.
+
 ## v0.10 accumulation and recovery
 
 - The [data-parallel trainer](MULTI_GPU.md) supports multiple rounds per
