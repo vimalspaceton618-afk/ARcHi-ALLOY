@@ -243,6 +243,34 @@ jobs:
               exit 1
             fi
           done
+      - name: Accumulation, stale cursor rejection and v7 epoch recovery
+        run: |
+          args=(--release-dir /tmp/alloy-ada-release --pin "$RELEASE_SHA" --status /tmp/alloy-governance.json)
+          python tools/check_dp_restart.py --alloy target/debug/alloy --backend dp-flex --devices 0,1 \
+            --accumulation-steps 2 "${args[@]}"
+          export RECOVERY=/tmp/alloy-v7/checkpoint.json
+          dp() { target/debug/alloy train-native-packed "${args[@]}" --backend dp-flex --devices 0,1 --accumulation-steps 3 "$@"; }
+          if dp --steps 5 --checkpoint-every 4 --out "$(dirname "$RECOVERY")" --python /tmp/alloy-interrupt; then
+            echo "Verifier outage at epoch boundary was ignored"
+            exit 1
+          fi
+          python - <<'PY'
+          import json, os
+          with open(os.environ["RECOVERY"]) as f:
+              envelope = json.load(f)
+          assert envelope["format"] == "alloy-dp-checkpoint-v7"
+          state = json.loads(envelope["payload_json"])
+          assert state["processed_sequences"] == 24 and state["optimizer"]["step"] == 4
+          assert state["native_cursor"]["epoch"] == 0
+          PY
+          dp --steps 5 --resume "$RECOVERY" --out "$(dirname "$RECOVERY")"
+          dp --steps 5 --out /tmp/alloy-v7-full
+          cmp "$RECOVERY" /tmp/alloy-v7-full/checkpoint.json
+          if dp --steps 6 --resume "$RECOVERY" --python /bin/true --out /tmp/alloy-noop; then
+            echo "Silent verifier accepted"
+            exit 1
+          fi
+          test ! -e /tmp/alloy-noop/checkpoint.json
       - name: Explicit training backend selection is fail closed
         run: |
           cargo run --locked --quiet -p alloy-cli -- backend-capabilities > /tmp/alloy-capabilities.json
@@ -347,6 +375,10 @@ jobs:
         run: |
           cargo run --locked --quiet -p alloy-cli --features burn-flex -- dp-parity \
             --backend dp-flex --devices 0,1 --fixture /tmp/alloy-tars-reference.json
+      - name: Compare two rounds on two ranks against four-row batched Python TARS
+        run: |
+          cargo run --locked --quiet -p alloy-cli --features burn-flex -- dp-parity \
+            --backend dp-flex --devices 0,1 --accumulation-steps 2 --fixture /tmp/alloy-tars-reference.json
       - name: Compare Burn Flex full tiny TARS graph against pinned Python trace
         run: |
           cargo run --locked --quiet -p alloy-cli --features burn-flex --             burn-tars-parity --fixture /tmp/alloy-tars-reference.json             > /tmp/alloy-burn-tars-python.json

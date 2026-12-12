@@ -161,8 +161,23 @@ def main():
                [(mixed, prefix), (empty, suffix), (prefix, mixed), (suffix, empty)]]
     parallel = trace(module, torch, name="two_rank_global", experts=4, top_k=2,
                      layers=2, samples=batches, batched=True)
+    # Each four-row batch is one Python forward/backward and one optimizer
+    # update. Rust processes rows 0–1 and 2–3 in separate rounds. The second
+    # step has no supervised targets in round one, but its routes still count.
+    dense = ([8, 11, 6], [11, 6, 2], [True, True, True])
+    masked = ([13, 2, 7], [2, 7, 4], [False, False, False])
+    accumulated = [
+        tuple(zip(mixed, prefix, empty, suffix)),
+        tuple(zip(empty, masked, dense, mixed)),
+        tuple(zip(suffix, masked, prefix, dense)),
+        tuple(zip(dense, mixed, suffix, prefix)),
+    ]
+    parallel_accumulated = trace(
+        module, torch, name="two_rank_two_round_global", experts=4, top_k=2,
+        layers=2, samples=accumulated, batched=True)
     fixture = {
         "parallel": parallel,
+        "parallel_accumulated": parallel_accumulated,
         "reference": "Python TARS tars.neural.TarsSparseTransformer",
         "torch_version": torch.__version__,
         "cases": cases,

@@ -181,14 +181,16 @@ fn verify_ada_governance(args: &[String], release_pin: &str) -> Result<()> {
     let python = option(args, "--python").unwrap_or_else(|| "python3".to_owned());
     let script = "import sys; from pathlib import Path; \
         from ada_datasets.release_governance import assert_release_active; \
-        assert_release_active(Path(sys.argv[1]),sys.argv[2])";
+        assert_release_active(Path(sys.argv[1]),sys.argv[2]); \
+        sys.stdout.buffer.write(('active:' + sys.argv[2]).encode('ascii'))";
     let result = Command::new(python)
         .arg("-c")
         .arg(script)
         .arg(&status)
         .arg(release_pin)
-        .status()?;
-    if !result.success() {
+        .output()?;
+    // A successful no-op interpreter must not count as an active release.
+    if !result.status.success() || result.stdout != format!("active:{release_pin}").as_bytes() {
         return Err(error(
             "ADA release is inactive, quarantined, or its status cannot be verified",
         ));
@@ -460,18 +462,18 @@ Commands:
   alloy inspect --checkpoint FILE
   alloy plan [--gpus 256 --tp 2 --pp 8 --dp 16 --ep 8]
   alloy backend-capabilities
-  alloy dp-preflight --backend dp-cuda|dp-rocm|dp-flex --devices 0,1
-  alloy dp-parity --backend dp-cuda|dp-rocm|dp-flex --devices 0,1 --fixture PYTHON_TRACE_JSON
+  alloy dp-preflight --backend dp-cuda|dp-rocm|dp-flex --devices 0,1 [--accumulation-steps N]
+  alloy dp-parity --backend dp-cuda|dp-rocm|dp-flex --devices 0,1 [--accumulation-steps 1|2] --fixture PYTHON_TRACE_JSON
   alloy burn-flex-probe             (requires --features burn-flex)
   alloy burn-tars-parity [--fixture PYTHON_TRACE_JSON]  (Burn Flex tiny TARS forward/backward reference)
   Native backends: cpu-oracle (default), burn-flex, burn-flex-tensor, dp-flex, dp-cuda, dp-rocm.
-  Parallel runs require --devices with at least two distinct ordinals.
+  Parallel runs require at least two distinct devices. Devices × accumulation steps must be <= 64.
   alloy tars-parity --fixture PINNED_PYTHON_TARS_JSON
   alloy packed-inspect --export DIR --pin ADA_SHA --export-sha EXPORT_SHA --status REGISTRY [--split train|validation|test]
   alloy train-packed --export DIR --pin ADA_SHA --export-sha EXPORT_SHA --status REGISTRY [--steps 1] [--out DIR] [--resume FILE]
   alloy eval-packed --checkpoint FILE --export DIR --pin ADA_SHA --export-sha EXPORT_SHA --status REGISTRY [--split validation|test]
   alloy native-packed-inspect --release-dir DIR --pin ADA_SHA --status REGISTRY
-  alloy train-native-packed --release-dir DIR --pin ADA_SHA --status REGISTRY [--backend NAME] [--devices 0,1] [--steps 1] [--checkpoint-every N] [--out DIR] [--resume FILE]
+  alloy train-native-packed --release-dir DIR --pin ADA_SHA --status REGISTRY [--backend NAME] [--devices 0,1] [--accumulation-steps N] [--steps 1] [--checkpoint-every N] [--out DIR] [--resume FILE]
   alloy eval-native-packed --release-dir DIR --pin ADA_SHA --status REGISTRY --checkpoint FILE [--split validation|test]
   (On Windows use --python python; Linux defaults to python3)
 

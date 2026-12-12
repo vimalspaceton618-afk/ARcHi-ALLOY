@@ -1,4 +1,4 @@
-# ALLOY v0.9 single-host data parallelism
+# ALLOY v0.10 single-host data parallelism
 
 The experimental Rust executor runs one full FP32 TARS replica per selected
 device. Use at least two NVIDIA GPUs **or** at least two AMD GPUs on the same
@@ -41,8 +41,8 @@ logical rank numbers and must be selected explicitly.
 ## Verify a pair before training
 
 Use the [pinned TARS setup](ACCELERATOR.md) and generate a fresh Python trace.
-The v0.9 generator adds four updates computed by a single batched Python
-graph. Install the pinned ADA-Datasets producer and use the small synthetic
+The generator includes independent two-row and four-row traces. Each trace
+uses four updates and a single batched Python graph per update. Install the pinned ADA-Datasets producer and use the small synthetic
 release described in the [CI workflow](../.github/workflows/rust.yml).
 Set RELEASE_DIR, RELEASE_SHA and STATUS to its directory, independently
 verified manifest digest and active governance registry.
@@ -68,11 +68,34 @@ with zero supervised targets. Maximum absolute differences were 2.31e-7
 or less for the objective, 4.53e-7 for gradients and 2.65e-7 for weights.
 The native ADA reader still enforces its original per-row mask contract.
 
+## Accumulate a larger batch
+
+The effective batch is the number of ranks times `--accumulation-steps`.
+ALLOY stages at most 64 rows per update and runs one worker per device at a
+time. It holds input rows and reference routes for the full batch in host
+memory. Only the current round needs worker gradient buffers. Every replica
+still needs space for the full model.
+
+For a verified synthetic release, check two ranks and two rounds together.
+
+```bash
+python tools/check_dp_restart.py --alloy "$ALLOY" --backend "$BACKEND" \
+  --devices 0,1 --accumulation-steps 2 --fixture /tmp/trace.json \
+  --release-dir "$RELEASE_DIR" --pin "$RELEASE_SHA" --status "$STATUS"
+```
+
+The Python parity fixtures cover one and two rounds with two ranks. The
+two-round CPU run matched every route, activity bit and optimizer clock
+over four updates. The maximum absolute gradient error was below 1.16e-7
+and the maximum weight error below 9.83e-7. One fixture round has no
+supervised targets. Its router contributions still count. The native ADA
+reader continues to enforce the release mask contract.
+
 ## Train and restart
 
 ```bash
 data=(--release-dir "$RELEASE_DIR" --pin "$RELEASE_SHA" --status "$STATUS")
-ranks=(--backend "$BACKEND" --devices 0,1)
+ranks=(--backend "$BACKEND" --devices 0,1 --accumulation-steps 2)
 "$ALLOY" train-native-packed "${data[@]}" "${ranks[@]}" \
   --steps 4 --checkpoint-every 1 --out alloy-run
 "$ALLOY" train-native-packed "${data[@]}" "${ranks[@]}" \
@@ -80,30 +103,41 @@ ranks=(--backend "$BACKEND" --devices 0,1)
 "$ALLOY" eval-native-packed "${data[@]}" --checkpoint alloy-run/checkpoint.json --split validation
 ```
 
-Steps are cumulative optimizer updates. Two ranks consume 16 train rows
-in eight updates. The CLI accepts 2 through 64 distinct ordinals. This bound
+Steps count completed optimizer updates. With these settings, eight updates
+consume 32 train rows. The CLI accepts 2 through 64 distinct ordinals. This bound
 limits worker creation and makes no claim about tested hardware scale.
 
 ## What one update does
 
-1. The coordinator reads one consecutive training row per rank. All workers
+1. The coordinator reads one consecutive training row per rank per round. All workers
    start from identical weights. Attention stays within each packed row.
 2. An FP64 reference pass counts expert selections across the logical batch.
    Each worker executes its own Burn forward and backward graph concurrently.
-   Language loss divides by the total supervised targets across ranks.
+   Language loss divides by the total supervised targets across ranks and rounds.
    Router importance includes every input position. The load fraction counts
    all selected slots across ranks for each layer. Every worker must reproduce
    the reference routes and pass objective, activity and gradient checks.
-3. The host sums gradient contributions in rank order in FP64 and takes the
+3. The host sums gradient contributions in round order, then rank order in FP64 and takes the
    union of active parameters. Rank zero clips once and applies sparse FP32
    tensor AdamW. An expert idle everywhere retains weights, moments and clock.
 4. Only a successful update advances the committed cursor. The next step
    copies the updated weights to every replica. Governance is checked before
    publishing each checkpoint.
 
-The v6 checkpoint pins the runtime, ordered ordinals, reported hardware,
-optimizer state, release, tokenizer and next row. The processed row count must
-equal optimizer steps times rank count. A rank error, panic or parity failure
+The default single round preserves the v6 format. Multiple rounds use v7
+and pin the round count alongside the runtime, ordered ordinals, reported
+hardware, optimizer state, release, tokenizer and next row. Resuming with
+a different number of rounds requires a new run. The processed row count
+must equal completed steps times ranks times rounds.
+
+On resume the reader checks the saved position against verified Parquet
+row-group lengths. At an exact epoch boundary the cursor points past the
+last shard until the next read. Checking completed epochs requires hashing
+all training shards once during cursor validation. Use a trusted Python
+environment with the official ADA verifier. It must confirm the specific
+release digest before training and publication.
+
+A rank error, panic or parity failure
 discards the staged update. Restart the process from the last published
 checkpoint after a crash or hung driver. No automatic rank replacement,
 resharding or cross-backend resume is available. Physical addresses identify

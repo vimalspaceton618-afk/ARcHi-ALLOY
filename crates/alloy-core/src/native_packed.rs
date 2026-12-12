@@ -218,10 +218,102 @@ impl<G: Fn(&str) -> Result<()>> Release<G> {
             split: split_meta,
             cursor,
             repeat,
+            train_rows_remaining: None,
             shard: None,
             reader: None,
             pending: Vec::new().into_iter(),
             failed: false,
+        })
+    }
+
+    /// Bind the resume position and check every subsequent epoch boundary
+    /// before a row can reach the optimizer, including within a single update.
+    pub fn train_stream(&self, cursor: Cursor, processed: u64) -> Result<Stream<'_, G>> {
+        self.validate_train_cursor(cursor, processed)?;
+        let mut stream = self.stream("train", cursor, true)?;
+        let count = stream.split.block_count;
+        if count == 0 {
+            return Err(error("ADA training split is empty"));
+        }
+        stream.train_rows_remaining = Some(count - processed % count);
+        Ok(stream)
+    }
+
+    /// Check the exact next train row, including resumes that request no updates.
+    /// Verify one shard at a time without decoding or retaining any token rows.
+    fn validate_train_cursor(&self, cursor: Cursor, processed_sequences: u64) -> Result<()> {
+        let mismatch = || error("ADA train cursor disagrees with processed sequences");
+        if processed_sequences == 0 {
+            return if cursor == Cursor::default() {
+                Ok(())
+            } else {
+                Err(mismatch())
+            };
+        }
+        let train = &self.manifest.splits["train"];
+        let count = train.block_count;
+        // The reader advances the epoch on the next read, not on the last row.
+        if count == 0 || cursor.epoch != (processed_sequences - 1) / count {
+            return Err(mismatch());
+        }
+        let offset = (processed_sequences - 1) % count + 1;
+        let mut seen = 0u64;
+        for index in 0..train.blocks.len() {
+            let shard = self.open_shard(train, index)?;
+            for group in 0..shard.metadata.metadata().num_row_groups() {
+                let rows = u64::try_from(shard.group_rows(group)?)?;
+                let end = seen.checked_add(rows).ok_or_else(mismatch)?;
+                if end > count {
+                    return Err(mismatch());
+                }
+                if seen <= offset && offset < end {
+                    if cursor.shard_index != index
+                        || cursor.row_group != group
+                        || u64::try_from(cursor.row)? != offset - seen
+                    {
+                        return Err(mismatch());
+                    }
+                    // Once an epoch has completed its length must also be verified.
+                    if cursor.epoch == 0 {
+                        return Ok(());
+                    }
+                }
+                seen = end;
+            }
+        }
+        if seen != count
+            || (offset == count
+                && (cursor.shard_index != train.blocks.len()
+                    || cursor.row_group != 0
+                    || cursor.row != 0))
+        {
+            return Err(mismatch());
+        }
+        Ok(())
+    }
+
+    fn open_shard(&self, split: &Split, index: usize) -> Result<Shard> {
+        self.check_active()?;
+        let name = &split.blocks[index];
+        let pin = &self.manifest.artifacts[name];
+        let mut file = verify_file(artifact(&self.root, name)?, pin, name)?;
+        file.seek(SeekFrom::End(-8))?;
+        let mut footer = [0; 8];
+        file.read_exact(&mut footer)?;
+        if &footer[4..] != b"PAR1"
+            || u64::from(u32::from_le_bytes(footer[..4].try_into()?)) > MAX_MANIFEST
+        {
+            return Err(error("Invalid or oversized ADA Parquet footer"));
+        }
+        let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::default())?;
+        check_schema(metadata.schema().fields(), self.info.sequence_length)?;
+        if metadata.metadata().num_row_groups() == 0 {
+            return Err(error("Empty ADA shard"));
+        }
+        Ok(Shard {
+            index,
+            file,
+            metadata,
         })
     }
 
@@ -256,11 +348,31 @@ struct Shard {
     metadata: ArrowReaderMetadata,
 }
 
+impl Shard {
+    fn group_rows(&self, index: usize) -> Result<usize> {
+        let metadata = self.metadata.metadata();
+        if index >= metadata.num_row_groups() {
+            return Err(error("ADA cursor row group outside shard"));
+        }
+        let group = metadata.row_group(index);
+        if group.num_rows() <= 0
+            || group.total_byte_size() <= 0
+            || group.total_byte_size() > MAX_GROUP_BYTES
+            || group.compressed_size() <= 0
+            || group.compressed_size() > MAX_GROUP_BYTES
+        {
+            return Err(error("ADA Parquet group size outside reader limits"));
+        }
+        Ok(usize::try_from(group.num_rows())?)
+    }
+}
+
 pub struct Stream<'a, G> {
     release: &'a Release<G>,
     split: &'a Split,
     cursor: Cursor,
     repeat: bool,
+    train_rows_remaining: Option<u64>,
     shard: Option<Shard>,
     reader: Option<ParquetRecordBatchReader>,
     pending: std::vec::IntoIter<Sequence>,
@@ -334,6 +446,15 @@ impl<G: Fn(&str) -> Result<()>> Stream<'_, G> {
                 self.cursor.shard_index += 1;
             }
         }
+        if let Some(remaining) = &mut self.train_rows_remaining {
+            *remaining -= 1;
+            if (*remaining == 0) != (self.cursor.shard_index == self.split.blocks.len()) {
+                return Err(error("ADA train epoch length differs from manifest"));
+            }
+            if *remaining == 0 {
+                *remaining = self.split.block_count;
+            }
+        }
         Ok(Some(sample))
     }
 
@@ -343,44 +464,14 @@ impl<G: Fn(&str) -> Result<()>> Stream<'_, G> {
             .as_ref()
             .is_none_or(|shard| shard.index != self.cursor.shard_index)
         {
-            self.release.check_active()?;
-            let name = &self.split.blocks[self.cursor.shard_index];
-            let pin = &self.release.manifest.artifacts[name];
-            let mut file = verify_file(artifact(&self.release.root, name)?, pin, name)?;
-            file.seek(SeekFrom::End(-8))?;
-            let mut footer = [0; 8];
-            file.read_exact(&mut footer)?;
-            if &footer[4..] != b"PAR1"
-                || u64::from(u32::from_le_bytes(footer[..4].try_into()?)) > MAX_MANIFEST
-            {
-                return Err(error("Invalid or oversized ADA Parquet footer"));
-            }
-            let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::default())?;
-            check_schema(
-                metadata.schema().fields(),
-                self.release.info.sequence_length,
-            )?;
-            self.shard = Some(Shard {
-                index: self.cursor.shard_index,
-                file,
-                metadata,
-            });
+            self.shard = Some(
+                self.release
+                    .open_shard(self.split, self.cursor.shard_index)?,
+            );
         }
         let shard = self.shard.as_ref().unwrap();
-        let metadata = shard.metadata.metadata();
-        if self.cursor.row_group >= metadata.num_row_groups() {
-            return Err(error("ADA cursor row group outside shard"));
-        }
-        let group = metadata.row_group(self.cursor.row_group);
-        if self.cursor.row >= usize::try_from(group.num_rows())?
-            || group.total_byte_size() <= 0
-            || group.total_byte_size() > MAX_GROUP_BYTES
-            || group.compressed_size() <= 0
-            || group.compressed_size() > MAX_GROUP_BYTES
-        {
-            return Err(error(
-                "ADA row cursor or Parquet group size outside reader limits",
-            ));
+        if self.cursor.row >= shard.group_rows(self.cursor.row_group)? {
+            return Err(error("ADA row cursor outside row group"));
         }
         let width = self.release.info.sequence_length;
         let batch_rows = (MAX_BATCH_VALUES / (width + 1)).clamp(1, MAX_BATCH_ROWS);
@@ -570,7 +661,7 @@ mod tests {
         let pin = crate::data::sha256(&bytes);
         fs::write(root.join("manifest.json"), bytes).unwrap();
         let active = Cell::new(true);
-        let release = Release::open(&root, &pin, |sha| {
+        let mut release = Release::open(&root, &pin, |sha| {
             assert_eq!(sha, &pin);
             if active.get() {
                 Ok(())
@@ -582,6 +673,47 @@ mod tests {
         assert_eq!(release.verify_split("train").unwrap(), (4, 4));
         assert_eq!(release.verify_split("test").unwrap(), (0, 0));
         assert!(release.stream("test", Cursor::default(), true).is_err());
+        // A structurally valid cursor can still replay or skip train rows.
+        // Cover a row, group, shard, exact epoch boundary and the next epoch.
+        let mut progress = release.stream("train", Cursor::default(), true).unwrap();
+        for count in 0..=9 {
+            let cursor = progress.cursor();
+            release.validate_train_cursor(cursor, count).unwrap();
+            for incorrect in [
+                Cursor {
+                    epoch: cursor.epoch + 1,
+                    ..cursor
+                },
+                Cursor {
+                    row: cursor.row + 1,
+                    ..cursor
+                },
+                Cursor {
+                    row_group: cursor.row_group + 1,
+                    ..cursor
+                },
+                Cursor {
+                    shard_index: cursor.shard_index + 1,
+                    ..cursor
+                },
+            ] {
+                assert!(release.validate_train_cursor(incorrect, count).is_err());
+            }
+            assert!(release.validate_train_cursor(cursor, count + 1).is_err());
+            progress.next_sequence().unwrap().unwrap();
+        }
+        drop(progress);
+        assert!(release.validate_train_cursor(Cursor::default(), 1).is_err());
+        // The next epoch starts only when its first row is consumed.
+        assert!(release
+            .validate_train_cursor(
+                Cursor {
+                    epoch: 1,
+                    ..Cursor::default()
+                },
+                4
+            )
+            .is_err());
         let mut initial = release.stream("train", Cursor::default(), true).unwrap();
         let first = initial.next_sequence().unwrap().unwrap();
         assert_eq!(first.input, [2, 5, 2]);
@@ -602,9 +734,44 @@ mod tests {
         assert_eq!(restarted.next_sequence().unwrap().unwrap().target[0], 6);
         active.set(false);
         let last = restarted.cursor();
+        assert!(release.validate_train_cursor(last, 6).is_err());
         assert!(restarted.next_sequence().is_err());
         assert_eq!(restarted.cursor(), last);
         drop((initial, restarted));
+        active.set(true);
+        // Both early and late epoch boundaries must fail before publication.
+        for count in [3, 5] {
+            release
+                .manifest
+                .splits
+                .get_mut("train")
+                .unwrap()
+                .block_count = count;
+            let mut stream = release.train_stream(Cursor::default(), 0).unwrap();
+            for _ in 1..count.min(4) {
+                stream.next_sequence().unwrap().unwrap();
+            }
+            let last = stream.cursor();
+            assert!(stream.next_sequence().is_err());
+            assert_eq!(stream.cursor(), last);
+        }
+        release
+            .manifest
+            .splits
+            .get_mut("train")
+            .unwrap()
+            .block_count = 4;
+        // Earlier shards must still match their pins when resuming in a later shard.
+        write_shard(&root.join("a.parquet"), &[9, 10, 11]);
+        assert!(release
+            .validate_train_cursor(
+                Cursor {
+                    shard_index: 1,
+                    ..Cursor::default()
+                },
+                3
+            )
+            .is_err());
         fs::remove_dir_all(root).unwrap();
     }
 }

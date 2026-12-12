@@ -83,6 +83,7 @@ fn placement(args: &[String]) -> Result<DataParallel> {
         fabric,
         devices,
         hardware: Vec::new(),
+        accumulation_steps: number(args, "--accumulation-steps", 1)?,
     };
     plan.validate()?;
     #[cfg(feature = "burn-flex")]
@@ -95,14 +96,35 @@ fn placement(args: &[String]) -> Result<DataParallel> {
     ))
 }
 
-pub fn preflight(args: &[String]) -> Result<()> {
-    if args.len() != 4 {
-        return Err(error("Specify exactly --backend and --devices"));
+fn check_dp_options(args: &[String], parity: bool) -> Result<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    for pair in args.chunks(2) {
+        let flag = pair[0].as_str();
+        if !(matches!(flag, "--backend" | "--devices" | "--accumulation-steps")
+            || (parity && flag == "--fixture"))
+            || pair.len() != 2
+            || pair[1].starts_with("--")
+            || !seen.insert(flag)
+        {
+            return Err(error(format!(
+                "Unknown, repeated or incomplete data parallel option: {flag}"
+            )));
+        }
     }
+    Ok(())
+}
+
+pub fn preflight(args: &[String]) -> Result<()> {
+    check_dp_options(args, false)?;
     let plan = placement(args)?;
     println!(
         "{}",
-        serde_json::json!({"placement":plan,"world_size":plan.devices.len(),"device_arithmetic_passed":true,"gpu":plan.fabric!=Fabric::Flex,"reduction":"host-rank-order","training_validated":false})
+        serde_json::json!({
+            "placement":plan, "world_size":plan.devices.len(),
+            "accumulation_steps":plan.accumulation_steps, "rows_per_update":plan.rows_per_update()?,
+            "optimizer_device":plan.devices[0], "device_arithmetic_passed":true,
+            "gpu":plan.fabric!=Fabric::Flex,"reduction":"host-rank-order","training_validated":false
+        })
     );
     Ok(())
 }
@@ -166,6 +188,7 @@ pub fn train(args: &[String]) -> Result<()> {
                 | "--steps"
                 | "--out"
                 | "--devices"
+                | "--accumulation-steps"
                 | "--backend"
                 | "--checkpoint-every"
                 | "--resume"
@@ -182,12 +205,17 @@ pub fn train(args: &[String]) -> Result<()> {
     let backend = if name.starts_with("dp-") {
         Execution::Parallel(placement(args)?)
     } else {
-        if option(args, "--devices").is_some() {
-            return Err(error("--devices requires an explicit dp-* backend"));
+        if option(args, "--devices").is_some() || option(args, "--accumulation-steps").is_some() {
+            return Err(error(
+                "--devices and --accumulation-steps require an explicit dp-* backend",
+            ));
         }
         Execution::Local(select_training_backend(&name)?)
     };
     let width = backend.plan().map_or(1, |p| p.devices.len());
+    let batch_size = backend
+        .plan()
+        .map_or(Ok(1), DataParallel::rows_per_update)?;
     let release = open(args)?;
     let info = release.info();
     let target = number(args, "--steps", 1)? as u64;
@@ -222,14 +250,14 @@ pub fn train(args: &[String]) -> Result<()> {
         ));
     }
     let cursor = validate_checkpoint(&state, info)?;
-    let mut stream = release.stream("train", cursor, true)?;
+    let mut stream = release.train_stream(cursor, state.processed_sequences)?;
     if target < state.optimizer.step {
         return Err(error("Requested step precedes checkpoint step"));
     }
     let first_step = state.optimizer.step;
     let mut last_step = None;
     while state.optimizer.step < target {
-        let rows = (0..width)
+        let rows = (0..batch_size)
             .map(|_| {
                 stream
                     .next_sequence()?
@@ -256,7 +284,7 @@ pub fn train(args: &[String]) -> Result<()> {
             },
             "gpu_trained": state.optimizer.step>first_step && backend.plan().is_some_and(|p|p.fabric!=Fabric::Flex),
             "data_parallel":backend.plan(),"world_size":width,"last_step":last_step,
-            "processed_sequences":state.processed_sequences,
+            "processed_sequences":state.processed_sequences, "rows_per_update":batch_size,
             "steps": state.optimizer.step, "steps_executed": state.optimizer.step - first_step,
             "cursor": state.native_cursor,
         })
@@ -307,10 +335,8 @@ pub fn evaluate(args: &[String]) -> Result<()> {
 
 #[cfg(feature = "burn-flex")]
 pub fn parity(args: &[String]) -> Result<()> {
+    check_dp_options(args, true)?;
     let plan = placement(args)?;
-    if args.len() != 6 {
-        return Err(error("Specify exactly --backend, --devices and --fixture"));
-    }
     let fixture = serde_json::from_slice(&std::fs::read(needed(args, "--fixture")?)?)?;
     println!("{}", alloy_backend::parallel::parity(&plan, fixture)?);
     Ok(())

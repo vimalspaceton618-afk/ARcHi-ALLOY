@@ -1,5 +1,5 @@
 //! Synchronous, single-host data parallelism. Each worker receives one row
-//! and a full immutable model. The coordinator sums in rank order, clips
+//! per round and a full immutable model. The coordinator sums in rank order, clips
 //! once and applies one optimizer step on the first device.
 use crate::{
     burn_adamw,
@@ -118,6 +118,7 @@ pub fn preflight(plan: &DataParallel) -> Result<DataParallel> {
 pub struct ParallelReport {
     pub step: u64,
     pub sequences: usize,
+    pub accumulation_steps: usize,
     pub supervised_tokens: usize,
     pub objective: f64,
     pub gradient_norm: f64,
@@ -129,25 +130,25 @@ fn check_rank(
     model: &CpuModel,
     row: &Sequence,
     objective: &BatchObjective,
-    rank: usize,
+    row_index: usize,
     actual: &BurnTarsResult,
 ) -> Result<f64> {
     let (loss, reference, active) = model.batch_contribution(row, objective)?;
-    if actual.routes != objective.routes[rank]
+    if actual.routes != objective.routes[row_index]
         || actual.present != active
         || actual.gradients.len() != reference.len()
         || !actual.total_loss.is_finite()
         || (actual.total_loss - loss).abs() > 3e-3
     {
         return Err(error(format!(
-            "Rank {rank} route, activity or objective differs from FP64"
+            "Row {row_index} route, activity or objective differs from FP64"
         )));
     }
     let (mut delta, mut norm) = (0., 0.);
     for (&g, r) in actual.gradients.iter().zip(reference) {
-        if !g.is_finite() || (g - r).abs() > 3e-3 {
+        if !g.is_finite() || !r.is_finite() || (g - r).abs() > 3e-3 {
             return Err(error(format!(
-                "Rank {rank} gradient failed FP64 comparison"
+                "Row {row_index} gradient failed FP64 comparison"
             )));
         }
         delta += (g - r).powi(2);
@@ -156,7 +157,7 @@ fn check_rank(
     let relative = (delta / norm.max(1e-30_f64)).sqrt();
     if !relative.is_finite() || relative > 2e-2 {
         return Err(error(format!(
-            "Rank {rank} relative gradient error {relative}"
+            "Row {row_index} relative gradient error {relative}"
         )));
     }
     Ok(relative)
@@ -209,9 +210,9 @@ where
     state.validate()?;
     if state.training_backend.as_deref() != Some(BURN_DP)
         || state.data_parallel.as_ref() != Some(plan)
-        || rows.len() != plan.devices.len()
+        || rows.len() != plan.rows_per_update()?
     {
-        return Err(error("Expected exactly one row per pinned rank"));
+        return Err(error("Expected one row per pinned rank per round"));
     }
     let mut next = state.clone();
     let update = advance(plan, &mut next.model, &mut next.optimizer, rows, worker)?;
@@ -234,41 +235,55 @@ fn advance<F>(
 where
     F: Fn(usize, &CpuModel, &Sequence, &BatchObjective) -> Result<BurnTarsResult> + Sync,
 {
-    if rows.len() != plan.devices.len() {
-        return Err(error("Batch width differs from rank count"));
+    if rows.len() != plan.rows_per_update()? {
+        return Err(error("Batch size differs from pinned accumulation plan"));
     }
 
+    // All rounds share one global LM denominator and router load distribution.
+    // Keep only one round of worker gradients live. A later failure discards
+    // the reduction without touching the optimizer or publishing progress.
     let objective = BatchObjective::plan(model, rows)?;
-    let results = thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for (rank, row) in rows.iter().enumerate() {
-            let (worker, objective, model) = (&worker, &objective, &*model);
-            handles.push(scope.spawn(move || worker(rank, model, row, objective)));
-        }
-        // Join every rank even after an error, including panics in device code.
-        handles
-            .into_iter()
-            .enumerate()
-            .map(|(rank, h)| {
-                h.join()
-                    .unwrap_or_else(|_| Err(error(format!("Rank {rank} panicked"))))
-            })
-            .collect::<Vec<_>>()
-    });
+    let width = plan.devices.len();
     let mut gradients = vec![0.0; model.weights.len()];
     let mut present = vec![false; gradients.len()];
     let mut total = 0.;
     let mut max_error = 0.0_f64;
-    for (rank, result) in results.into_iter().enumerate() {
-        let result = result.map_err(|e| error(format!("Rank {rank} failed: {e}")))?;
-        max_error = max_error.max(check_rank(model, &rows[rank], &objective, rank, &result)?);
-        total += result.total_loss;
-        for (i, &active) in result.present.iter().enumerate() {
-            if active {
-                gradients[i] += result.gradients[i];
-                present[i] = true;
+    for (round, batch) in rows.chunks_exact(width).enumerate() {
+        let results = thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(width);
+            for (rank, row) in batch.iter().enumerate() {
+                let (worker, objective, model) = (&worker, &objective, &*model);
+                handles.push(
+                    thread::Builder::new()
+                        .spawn_scoped(scope, move || worker(rank, model, row, objective)),
+                );
+            }
+            // Join all started ranks even if a sibling failed to start or panicked.
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle?
+                        .join()
+                        .unwrap_or_else(|_| Err(error("Worker panicked")))
+                })
+                .collect::<Vec<Result<_>>>()
+        });
+        for (rank, result) in results.into_iter().enumerate() {
+            let result =
+                result.map_err(|e| error(format!("Round {round} rank {rank} failed: {e}")))?;
+            let index = round * width + rank;
+            max_error = max_error.max(check_rank(model, &rows[index], &objective, index, &result)?);
+            total += result.total_loss;
+            for (i, &active) in result.present.iter().enumerate() {
+                if active {
+                    gradients[i] += result.gradients[i];
+                    present[i] = true;
+                }
             }
         }
+    }
+    if !total.is_finite() || !gradients.iter().all(|g| g.is_finite()) {
+        return Err(error("Non-finite accumulated objective or gradient"));
     }
     let norm = catch_unwind(AssertUnwindSafe(|| {
         burn_adamw::update_on(
@@ -283,6 +298,7 @@ where
     let report = ParallelReport {
         step: optimizer.step,
         sequences: rows.len(),
+        accumulation_steps: plan.accumulation_steps,
         supervised_tokens: objective.supervised(),
         objective: total,
         gradient_norm: norm,
@@ -331,7 +347,13 @@ pub fn parity(plan: &DataParallel, fixture: serde_json::Value) -> Result<serde_j
             "Expected pinned Python TARS fixture and exactly two ranks",
         ));
     }
-    let trace: Trace = serde_json::from_value(fixture["parallel"].clone())?;
+    let key = match plan.accumulation_steps {
+        1 => "parallel",
+        2 => "parallel_accumulated",
+        _ => return Err(error("Pinned parity supports one or two rounds")),
+    };
+    let size = plan.rows_per_update()?;
+    let trace: Trace = serde_json::from_value(fixture[key].clone())?;
     if trace.steps.len() != 4 {
         return Err(error("Expected four batched updates"));
     }
@@ -347,8 +369,8 @@ pub fn parity(plan: &DataParallel, fixture: serde_json::Value) -> Result<serde_j
     let mut opt = AdamW::new(model.weights.len(), 0.005)?;
     let mut maxima = [0.0_f64; 6];
     for step in trace.steps {
-        if step.input.len() != 2 || step.target.len() != 2 || step.mask.len() != 2 {
-            return Err(error("Invalid Python rank count"));
+        if step.input.len() != size || step.target.len() != size || step.mask.len() != size {
+            return Err(error("Invalid Python batch size"));
         }
         let rows = step
             .input
@@ -420,6 +442,7 @@ mod tests {
             fabric: Fabric::Flex,
             devices: vec![0, 1],
             hardware: Vec::new(),
+            accumulation_steps: 1,
         };
         let mut model = CpuModel::new(
             ModelConfig {
@@ -509,6 +532,58 @@ mod tests {
         assert_eq!(state.native_cursor, Some(Cursor::default()));
         assert!(state.optimizer.individual_steps.contains(&0));
         state.processed_sequences = 1;
+        assert!(state.validate().is_err());
+    }
+
+    #[test]
+    fn two_rounds_match_four_ranks_and_commit_only_after_the_last_row() {
+        let (mut plan, mut state, mut rows) = fixture();
+        let mut wide_plan = plan.clone();
+        wide_plan.devices = vec![0, 1, 2, 3];
+        let mut wide = state.clone();
+        wide.data_parallel = Some(wide_plan.clone());
+        plan.accumulation_steps = 2;
+        state.data_parallel = Some(plan.clone());
+        rows.extend([
+            Sequence {
+                input: vec![3, 9],
+                target: vec![9, 1],
+                loss_mask: vec![false, true],
+            },
+            Sequence {
+                input: vec![7, 4],
+                target: vec![4, 5],
+                loss_mask: vec![true, true],
+            },
+        ]);
+        let before = serde_json::to_vec(&state).unwrap();
+        assert!(train_step(&plan, &mut state, &rows[..2]).is_err());
+        let failure = run(&plan, &mut state, &rows, |rank, model, row, obj| {
+            if rank == 1 && row.input == [7, 4] {
+                return Err(error("injected last-round failure"));
+            }
+            replica(&plan, rank, model, row, obj)
+        })
+        .unwrap_err();
+        assert!(failure.to_string().contains("last-round failure"));
+        assert_eq!(serde_json::to_vec(&state).unwrap(), before);
+        for step in 1..=2 {
+            let a = train_step(&plan, &mut state, &rows).unwrap();
+            let b = train_step(&wide_plan, &mut wide, &rows).unwrap();
+            assert_eq!((a.step, a.sequences, a.supervised_tokens), (step, 4, 5));
+            assert_eq!(a.objective, b.objective);
+            assert_eq!(a.gradient_norm, b.gradient_norm);
+            assert_eq!(state.model.weights, wide.model.weights);
+            assert_eq!(state.optimizer.first, wide.optimizer.first);
+            assert_eq!(state.optimizer.second, wide.optimizer.second);
+            assert_eq!(
+                state.optimizer.individual_steps,
+                wide.optimizer.individual_steps
+            );
+            assert_eq!(state.processed_sequences, 4 * step);
+            rows.rotate_left(1);
+        }
+        state.processed_sequences /= 2;
         assert!(state.validate().is_err());
     }
 
