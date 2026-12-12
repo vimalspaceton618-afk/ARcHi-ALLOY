@@ -2,12 +2,22 @@
 
 **Adaptive Learning, Orchestration & Yield Engine.** A Rust-first, correctness-led training runtime for [ARcHi's ADA and TARS research](https://github.com/vimalspaceton618-afk/ADA).
 
-## v0.9.0-alpha.1 · Experimental multi-GPU execution
+## v0.10.0-alpha.1 · Gradient accumulation and verified restart
 
-ALLOY now has a Rust data-parallel executor for **two or more GPUs on one
-host**. Each rank runs the full TARS graph on a different packed row.
-The host sums gradients in rank order. The first GPU applies one sparse
-AdamW update. Version-6 checkpoints bind the ordered device placement.
+Two ranks can process four packed rows in two rounds before a single sparse
+AdamW update. Set `--accumulation-steps 2` on a `dp-*` backend. The model
+uses the supervised tokens and expert selections across all four rows to
+compute one objective. The host sums gradients in round and rank order.
+
+```bash
+cargo run --locked -p alloy-cli --features burn-flex -- dp-preflight \
+  --backend dp-flex --devices 0,1 --accumulation-steps 2
+```
+
+The default is one round and preserves v6 checkpoints. Multiple rounds use
+v7 and require the same accumulation setting on resume. Every native trainer
+checks the saved row position against the pinned training shards before
+resuming, even if no additional optimizer step is requested.
 
 | Backend | Build feature | Evidence |
 |---|---|---|

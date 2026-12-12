@@ -65,7 +65,7 @@ impl TrainingState {
         }
         let width = if let Some(plan) = &self.data_parallel {
             plan.validate_bound()?;
-            plan.devices.len() as u64
+            plan.rows_per_update()? as u64
         } else {
             1
         };
@@ -110,6 +110,14 @@ struct Envelope {
 }
 fn format_for(state: &TrainingState) -> &'static str {
     match state.training_backend.as_deref() {
+        Some(BURN_DP)
+            if state
+                .data_parallel
+                .as_ref()
+                .is_some_and(|p| p.accumulation_steps > 1) =>
+        {
+            "alloy-dp-checkpoint-v7"
+        }
         Some(BURN_DP) => "alloy-dp-checkpoint-v6",
         Some(BURN_TENSOR) => "alloy-cpu-checkpoint-v5",
         Some(BURN_HOST) => "alloy-cpu-checkpoint-v4",

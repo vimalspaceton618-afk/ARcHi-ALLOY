@@ -44,6 +44,25 @@ impl MeshPlan {
 mod tests {
     use super::*;
     #[test]
+    fn legacy_placement_roundtrips_and_accumulation_is_bounded() {
+        let legacy = r#"{"fabric":"flex","devices":[2,0],"hardware":[]}"#;
+        let mut plan: super::DataParallel = serde_json::from_str(legacy).unwrap();
+        assert_eq!(plan.rows_per_update().unwrap(), 2);
+        assert_eq!(serde_json::to_string(&plan).unwrap(), legacy);
+        for rounds in [0, 33, usize::MAX] {
+            plan.accumulation_steps = rounds;
+            assert!(plan.validate().is_err());
+        }
+        plan.accumulation_steps = 32;
+        assert_eq!(plan.rows_per_update().unwrap(), 64);
+        let encoded = serde_json::to_string(&plan).unwrap();
+        assert_eq!(
+            serde_json::from_str::<super::DataParallel>(&encoded).unwrap(),
+            plan
+        );
+    }
+
+    #[test]
     fn validates_reference_layout() {
         let layout = MeshPlan {
             total_devices: 256,
@@ -78,9 +97,29 @@ pub struct DataParallel {
     pub devices: Vec<usize>,
     /// Runtime-reported physical identity in rank order. Flex uses logical ranks.
     pub hardware: Vec<String>,
+    /// Number of consecutive rounds per optimizer update. Keep v6 bytes intact.
+    #[serde(default = "one_round", skip_serializing_if = "is_one_round")]
+    pub accumulation_steps: usize,
+}
+
+fn one_round() -> usize {
+    1
+}
+
+fn is_one_round(rounds: &usize) -> bool {
+    *rounds == 1
 }
 
 impl DataParallel {
+    /// Bound host staging to the largest batch already supported by v0.9.
+    pub fn rows_per_update(&self) -> Result<usize> {
+        self.devices
+            .len()
+            .checked_mul(self.accumulation_steps)
+            .filter(|n| (1..=64).contains(n))
+            .ok_or_else(|| error("Expected 1..=64 rows per update (devices × accumulation steps)"))
+    }
+
     pub fn validate_bound(&self) -> Result<()> {
         self.validate()?;
         let expected = if self.fabric == Fabric::Flex {
@@ -103,6 +142,7 @@ impl DataParallel {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.rows_per_update()?;
         let unique: std::collections::BTreeSet<_> = self.devices.iter().collect();
         if !(2..=64).contains(&self.devices.len()) || unique.len() != self.devices.len() {
             return Err(error(

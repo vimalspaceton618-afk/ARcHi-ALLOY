@@ -29,6 +29,17 @@
 - Tiny FP64 Rust model trains with masked cross-entropy; production 32768-vocab data is intentionally rejected.
 - End-to-end fixture CI required to mark this stage verified.
 
+## v0.10 accumulation and recovery
+
+- The [data-parallel trainer](MULTI_GPU.md) supports multiple rounds per
+  optimizer step, a shared token denominator, global router load and sparse
+  activity across rounds. v7 records the number of rounds. One round keeps v6.
+- CPU tests compare two rounds on two ranks to one round on four ranks,
+  inject a final-round failure and check exact continued optimizer state.
+  Python parity uses a separate four-row trace with unequal supervision.
+- Hardware validation remains open. Run both one-round and two-round
+  parity and recovery on two devices for each vendor before performance work.
+
 ## v0.9 single-host data parallelism
 
 The [multi-GPU executor](MULTI_GPU.md) uses concurrent replicas, global
