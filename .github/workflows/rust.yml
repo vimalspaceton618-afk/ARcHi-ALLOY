@@ -393,6 +393,29 @@ jobs:
             --output /tmp/alloy-tars-reference.json
       - name: Compare CPU objectives, gradients, optimizer state, and disk restart
         run: cargo run --locked --quiet -p alloy-cli --bin alloy -- tars-parity --fixture /tmp/alloy-tars-reference.json
+      - name: Reject corrupted masked logits and ordered routes on the CPU oracle
+        run: |
+          python - <<'PY'
+          import json
+          import pathlib
+          import subprocess
+          path = pathlib.Path("/tmp/alloy-tars-reference.json")
+          for field in ("routes", "logits"):
+              fixture = json.loads(path.read_text())
+              case = fixture["cases"][-2]
+              assert case["name"] == "tars_native_labels"
+              step = case["steps"][0]
+              assert not step["mask"][-1]
+              if field == "routes":
+                  step[field][0][0].reverse()
+              else:
+                  step[field][-1] += 1.0
+              bad = path.with_name(f"bad-{field}.json")
+              bad.write_text(json.dumps(fixture))
+              check = subprocess.run(["target/debug/alloy", "tars-parity", "--fixture", str(bad)],
+                                     capture_output=True, text=True)
+              assert check.returncode != 0 and "ordered routes or logits differ" in check.stderr, check
+          PY
       - name: Compare two concurrent Flex ranks with batched Python TARS
         run: |
           cargo run --locked --quiet -p alloy-cli --features burn-flex -- dp-parity \
@@ -407,7 +430,7 @@ jobs:
           python - <<'PY'
           import json
           p = json.load(open("/tmp/alloy-burn-tars-python.json", encoding="utf-8"))
-          assert p["passed"] and p["checked_cases"] == 4 and p["checked_steps"] == 15
+          assert p["passed"] and p["checked_cases"] == 6 and p["checked_steps"] == 21
           assert p["all_expert_presence_match"]
           assert p["all_routes_match"] and p["all_clocks_match"] and p["optimizer"] == "tensor-adamw-f32"
           PY

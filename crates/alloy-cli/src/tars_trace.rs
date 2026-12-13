@@ -25,6 +25,8 @@ struct Step {
     input: Vec<usize>,
     target: Vec<usize>,
     mask: Vec<bool>,
+    routes: alloy_core::model::Routes,
+    logits: Vec<f64>,
     language_loss: f64,
     router_aux_loss: f64,
     total_loss: f64,
@@ -120,6 +122,14 @@ fn check_case(case: Case, path: &Path) -> Result<()> {
     );
     let mut resumed = None;
     for (i, step) in case.steps.iter().enumerate() {
+        let trace = continuous.model.forward_trace(&step.input)?;
+        let (logit_error, _) = errors(&trace.logits, &step.logits)?;
+        if trace.routes != step.routes || logit_error > 1e-4 {
+            return Err(error(format!(
+                "Python/Rust ordered routes or logits differ at step {}",
+                i + 1
+            )));
+        }
         let (language, aux, total) =
             continuous
                 .model

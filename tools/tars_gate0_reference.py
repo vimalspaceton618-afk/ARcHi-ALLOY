@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import sys
@@ -27,10 +28,11 @@ def parameter_layout(config):
     yield "final_norm.weight", None, False
 
 
-def trace(module, torch, *, name, experts, top_k, layers, samples, tie=False, batched=False):
+def trace(module, torch, *, name, experts, top_k, layers, samples, tie=False, batched=False,
+          native_labels=False, vocab_size=16, context=3):
     torch.manual_seed(6731)
     config = module.NeuralConfig(
-        vocab_size=16, max_seq_len=3, d_model=8, n_layers=layers, n_heads=2,
+        vocab_size=vocab_size, max_seq_len=context, d_model=8, n_layers=layers, n_heads=2,
         d_ff=8, n_experts=experts, top_k=top_k, dropout=0.0, router_aux_weight=0.01,
     )
     net = module.TarsSparseTransformer(config).double().train()
@@ -75,16 +77,26 @@ def trace(module, torch, *, name, experts, top_k, layers, samples, tie=False, ba
     steps = []
     for tokens, targets, mask in samples:
         optimizer.zero_grad(set_to_none=True)
-        # ADA targets are already shifted and use ADA token roles. The
-        # source labels API shifts targets and assumes ByteTokenizer IDs.
         routes.clear()
-        forward = net(torch.tensor(tokens if batched else [tokens], dtype=torch.long))
-        active = torch.tensor(mask, dtype=torch.bool)
-        language = torch.nn.functional.cross_entropy(
-            (forward["logits"] if batched else forward["logits"][0])[active],
-            torch.tensor(targets)[active])
+        inputs = torch.tensor(tokens if batched else [tokens], dtype=torch.long)
+        if native_labels:
+            # Preserve the final input in attention and MoE statistics. Only
+            # its target is absent. Python performs the shift inside forward.
+            forward = net(inputs, labels=inputs)
+            pad = module.ByteTokenizer.pad_id
+            targets = tokens[1:] + [pad]
+            mask = [target != pad for target in targets]
+            language = forward["language_loss"]
+            total = forward["loss"]
+        else:
+            # The ADA release already provides shifted targets and their mask.
+            forward = net(inputs)
+            active = torch.tensor(mask, dtype=torch.bool)
+            language = torch.nn.functional.cross_entropy(
+                (forward["logits"] if batched else forward["logits"][0])[active],
+                torch.tensor(targets)[active])
+            total = language + config.router_aux_weight * forward["router_loss"]
         auxiliary = forward["router_loss"]
-        total = language + config.router_aux_weight * auxiliary
         total.backward()
         gradients = flatten(lambda p: torch.zeros_like(p) if p.grad is None else p.grad)
         present = flatten(lambda p: torch.full_like(p, p.grad is not None, dtype=torch.bool))
@@ -132,8 +144,11 @@ def main():
     import torch
 
     torch.set_num_threads(1)
-    spec = importlib.util.spec_from_file_location(
-        "alloy_pinned_tars_neural", args.tars_root / "tars" / "neural.py")
+    source = args.tars_root / "tars" / "neural.py"
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    if digest != "b67e694b40072ee3707545e4cb8df7f2580e416dbc7ce4c66ea8d984e599913a":
+        raise ValueError("Expected the pinned TARS neural.py from b9f5f2fdc04f")
+    spec = importlib.util.spec_from_file_location("alloy_pinned_tars_neural", source)
     if spec is None or spec.loader is None:
         raise RuntimeError("Cannot load pinned TARS source")
     module = importlib.util.module_from_spec(spec)
@@ -154,6 +169,21 @@ def main():
         trace(module, torch, name="all_experts_two_layers", experts=3, top_k=3,
               layers=2, samples=[full, suffix, mixed]),
     ]
+    # Use identical weights and inputs in both cases. Native byte labels
+    # ignore 256, while the ADA row deliberately supervises that same ID.
+    rows = [[257, 67, 258, 256], [257, 98, 256, 256], [257, 2, 3, 258]]
+    common = dict(experts=3, top_k=2, layers=2, vocab_size=260, context=4)
+    native = trace(module, torch, name="tars_native_labels", native_labels=True,
+                   samples=[(row, None, None) for row in rows], **common)
+    packed = trace(module, torch, name="ada_token_256",
+                   samples=[(row, row[1:] + [9], [True, True, True, False])
+                            for row in rows], **common)
+    if (native["weights"] != packed["weights"]
+            or native["steps"][0]["routes"] != packed["steps"][0]["routes"]
+            or native["steps"][0]["logits"] != packed["steps"][0]["logits"]
+            or native["steps"][0]["gradients"] == packed["steps"][0]["gradients"]):
+        raise AssertionError("Expected identical initial forward passes and distinct objectives")
+    cases.extend([native, packed])
     # A single Python graph sees all ranks together. This independently checks
     # both global denominators and sparse activity across unequal target masks.
     empty = ([2, 3, 4], [3, 4, 5], [False, False, False])
@@ -180,6 +210,7 @@ def main():
         "parallel_accumulated": parallel_accumulated,
         "reference": "Python TARS tars.neural.TarsSparseTransformer",
         "torch_version": torch.__version__,
+        "source_sha256": digest,
         "cases": cases,
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
