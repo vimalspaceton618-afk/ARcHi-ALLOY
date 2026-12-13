@@ -95,7 +95,9 @@ pub(crate) fn probe(fabric: Fabric, id: usize) -> Result<Probe> {
         _ => usize::MAX,
     };
     if id >= visible {
-        return Err(error(format!("Device {id} unavailable ({visible} visible)")));
+        return Err(error(format!(
+            "Device {id} unavailable ({visible} visible)"
+        )));
     }
     let d = device(fabric, id)?;
     #[cfg(any(feature = "multi-cuda", feature = "multi-rocm"))]

@@ -16,6 +16,24 @@ fn close(actual: f64, expected: f64, floor: f64) -> bool {
         && (actual - expected).abs() <= floor + 2e-5 * expected.abs()
 }
 
+// Keep the FP32 reduction depth bounded. A long flat sum loses small
+// squared gradients after large entries, perturbing every clipped moment.
+fn gradient_norm(gradients: Tensor<1>) -> Result<f32> {
+    let mut squares = gradients.clone() * gradients;
+    let [mut length] = squares.dims();
+    while length > 32 {
+        let rows = length.div_ceil(32);
+        let padding = rows * 32 - length;
+        if padding != 0 {
+            let zeros = Tensor::<1>::zeros([padding], &squares.device());
+            squares = Tensor::cat(vec![squares, zeros], 0);
+        }
+        squares = squares.reshape([rows, 32]).sum_dim(1).reshape([rows]);
+        length = rows;
+    }
+    Ok(read(squares.sum().sqrt())?[0])
+}
+
 /// Compare the two optimizers on identical gradients, independently of
 /// the graph parity check. The scalar result is never copied into the update.
 pub(crate) fn update(
@@ -58,7 +76,7 @@ pub(crate) fn update_on(
         )
     };
     let g = gather(gradients);
-    let norm = read((g.clone() * g.clone()).sum().sqrt())?[0];
+    let norm = gradient_norm(g.clone())?;
     if !close(norm.into(), expected_norm, 1e-7) {
         return Err(error("Tensor AdamW gradient norm disagrees with FP64"));
     }
@@ -103,6 +121,17 @@ pub(crate) fn update_on(
 mod tests {
     use super::*;
     use alloy_core::model::ModelConfig;
+
+    #[test]
+    fn gradient_norm_retains_small_terms_after_a_large_component() {
+        let mut values = vec![0.0002_f32; 4099];
+        values[0] = 1.0;
+        let expected = (1.0_f64 + 4098.0 * f64::from(values[1]).powi(2)).sqrt();
+        let data = TensorData::new(values, [4099]);
+        let tensor = Tensor::<1>::from_data(data, &Device::flex());
+        let norm = gradient_norm(tensor).unwrap();
+        assert!((f64::from(norm) - expected).abs() < 1e-6);
+    }
 
     #[test]
     fn clips_only_present_gradients_and_preserves_idle_momentum_until_reactivation() {
