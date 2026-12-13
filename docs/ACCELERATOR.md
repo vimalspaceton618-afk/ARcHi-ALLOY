@@ -49,10 +49,37 @@ per-weight clock matched. Each row gives the maximum over all steps.
 | First moment, absolute | 1.35e-7 | 5e-5 |
 | Second moment, absolute | 1.22e-9 | 5e-7 |
 
-The CI artifact `burn-python-parity` contains the full metrics. The trace
-uses frozen initial weights, dropout zero and the ADA shifted target mask.
-The tie case establishes agreement for that fixture only. More tie shapes,
-source-native labels, initialization and nonzero dropout still need evidence.
+The table above records the historical four-case run. The current generator
+checks the pinned source digest before importing Python and adds two three-step
+traces. Both start from identical weights and inputs with 260 vocabulary entries.
+One calls TARS with native labels, including the final position in router
+statistics while ignoring byte PAD 256 and the final target. The other applies
+an external mask that supervises ID 256. The initial logits and routes must
+agree, and the two gradients must differ. CPU parity checks every ordered route
+and logit, including positions without a supervised target. Burn reports the
+full six-case, 21-step comparison in the `burn-python-parity` artifact.
+
+The scalar oracle chooses lower expert IDs on exact ties. Its four-expert
+tie test documents this policy independently of PyTorch's unspecified tie
+order. Fixtures use imported initial weights and zero dropout. Matching
+random initialization and nonzero dropout still needs separate evidence.
+
+## Single-device parity
+
+Run the same frozen Python reference on one explicitly selected card with
+the matching vendor runtime installed. Use a fresh trace from the generator
+above. Each command checks device availability and physical identity, then
+uses that card for both the FP32 graph and sparse tensor AdamW.
+
+```sh
+cargo run --locked -p alloy-cli --features multi-cuda -- burn-tars-parity --fixture /tmp/trace.json --backend cuda --device 0
+cargo run --locked -p alloy-cli --features multi-rocm -- burn-tars-parity --fixture /tmp/trace.json --backend rocm --device 0
+```
+
+Record the JSON report with the exact revision, driver and trace digest.
+Require a successful exit, six cases and 21 updates, the intended hardware,
+and matching routes, gradient presence and clocks. This comparison covers
+tiny FP32 fixtures. BF16 and multi-device results require separate runs.
 
 ## Proposed boundary
 

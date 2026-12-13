@@ -407,16 +407,38 @@ fn run_tars_parity(args: &[String]) -> Result<()> {
 
 #[cfg(feature = "burn-flex")]
 fn run_burn_tars_parity(args: &[String]) -> Result<()> {
+    use alloy_core::mesh::Fabric;
+    let mut seen = std::collections::BTreeSet::new();
+    for pair in args.chunks(2) {
+        let flag = pair[0].as_str();
+        if !matches!(flag, "--fixture" | "--backend" | "--device")
+            || pair.len() != 2
+            || pair[1].starts_with("--")
+            || !seen.insert(flag)
+        {
+            return Err(error(format!("Invalid or repeated parity option: {flag}")));
+        }
+    }
+    let fabric = match option(args, "--backend").as_deref() {
+        None | Some("burn-flex") if !seen.contains("--device") => Fabric::Flex,
+        Some("cuda") => Fabric::Cuda,
+        Some("rocm") => Fabric::Rocm,
+        _ => return Err(error("Expected burn-flex or an explicit cuda/rocm device")),
+    };
+    if fabric != Fabric::Flex && !(seen.contains("--fixture") && seen.contains("--device")) {
+        return Err(error("GPU parity requires --fixture and --device"));
+    }
     if let Some(path) = option(args, "--fixture") {
         let path = PathBuf::from(path);
         if path.is_symlink() {
             return Err(error("Source parity fixture cannot be a symbolic link"));
         }
         let value: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
-        let report = alloy_backend::burn_tars::check_python_fixture(value)?;
+        let ordinal = number(args, "--device", 0)?;
+        let report = alloy_backend::burn_tars::check_python_fixture_on(value, fabric, ordinal)?;
         println!("{}", serde_json::to_string_pretty(&report)?);
         if !report.passed {
-            return Err(error("Burn Flex and pinned Python TARS parity failed"));
+            return Err(error("Burn and pinned Python TARS parity failed"));
         }
     } else {
         let cfg = ModelConfig {
@@ -465,7 +487,8 @@ Commands:
   alloy dp-preflight --backend dp-cuda|dp-rocm|dp-flex --devices 0,1 [--accumulation-steps N]
   alloy dp-parity --backend dp-cuda|dp-rocm|dp-flex --devices 0,1 [--accumulation-steps 1|2] --fixture PYTHON_TRACE_JSON
   alloy burn-flex-probe             (requires --features burn-flex)
-  alloy burn-tars-parity [--fixture PYTHON_TRACE_JSON]  (Burn Flex tiny TARS forward/backward reference)
+  alloy burn-tars-parity [--fixture PYTHON_TRACE_JSON]  (Burn Flex CPU reference)
+  alloy burn-tars-parity --fixture PYTHON_TRACE_JSON --backend cuda|rocm --device ORDINAL
   Native backends: cpu-oracle (default), burn-flex, burn-flex-tensor, dp-flex, dp-cuda, dp-rocm.
   Parallel runs require at least two distinct devices. Devices × accumulation steps must be <= 64.
   alloy tars-parity --fixture PINNED_PYTHON_TARS_JSON

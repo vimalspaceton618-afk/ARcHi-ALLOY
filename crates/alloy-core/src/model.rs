@@ -9,6 +9,28 @@ pub const ROUTER_AUX_WEIGHT: f64 = 0.01;
 
 pub type Routes = Vec<Vec<Vec<usize>>>;
 
+/// Optional parity diagnostics. Logits include every position, even when
+/// the corresponding target does not contribute to the language loss.
+#[derive(Default)]
+pub struct ForwardTrace {
+    pub routes: Routes,
+    pub logits: Vec<f64>,
+}
+
+enum Capture<'a> {
+    Routes(&'a mut Routes),
+    Full(&'a mut ForwardTrace),
+}
+
+impl Capture<'_> {
+    fn routes(&mut self) -> &mut Routes {
+        match self {
+            Self::Routes(routes) => routes,
+            Self::Full(trace) => &mut trace.routes,
+        }
+    }
+}
+
 /// The load term in TARS is discrete. Compute it over the entire logical
 /// batch before differentiating each independent causal sequence. Workers
 /// must reproduce these routes exactly before their gradients may be summed.
@@ -41,7 +63,7 @@ impl BatchObjective {
                 &vec![true; row.input.len()],
                 false,
                 None,
-                Some(&mut routes),
+                Some(Capture::Routes(&mut routes)),
             )?;
             for (layer, positions) in routes.iter().enumerate() {
                 for &id in positions.iter().flatten() {
@@ -328,6 +350,20 @@ impl CpuModel {
         Ok((total, gradients.expect("backward requested"), activity))
     }
 
+    /// Collect a single forward pass for comparison to a frozen TARS trace.
+    pub fn forward_trace(&self, tokens: &[usize]) -> Result<ForwardTrace> {
+        let mut trace = ForwardTrace::default();
+        self.compute(
+            tokens,
+            tokens,
+            &vec![true; tokens.len()],
+            false,
+            None,
+            Some(Capture::Full(&mut trace)),
+        )?;
+        Ok(trace)
+    }
+
     fn compute(
         &self,
         tokens: &[usize],
@@ -335,7 +371,7 @@ impl CpuModel {
         mask: &[bool],
         backward: bool,
         batch: Option<&BatchObjective>,
-        mut routes: Option<&mut Routes>,
+        mut capture: Option<Capture<'_>>,
     ) -> Result<ObjectiveResult> {
         self.validate()?;
         let c = &self.config;
@@ -380,8 +416,8 @@ impl CpuModel {
             hidden.push(state);
         }
         for (layer_id, layer) in layout.layers.iter().enumerate() {
-            if let Some(out) = routes.as_mut() {
-                out.push(Vec::new());
+            if let Some(out) = capture.as_mut() {
+                out.routes().push(Vec::new());
             }
             let normed = hidden
                 .iter()
@@ -446,8 +482,8 @@ impl CpuModel {
                         .then(a.cmp(&b))
                 });
                 selected.truncate(c.top_k);
-                if let Some(out) = routes.as_mut() {
-                    out[layer_id].push(selected.clone());
+                if let Some(out) = capture.as_mut() {
+                    out.routes()[layer_id].push(selected.clone());
                 }
                 // Python TARS: softmax over all experts, then normalize the
                 // selected scores. This preserves gradients for top_k > 1.
@@ -524,6 +560,9 @@ impl CpuModel {
                     score = t.add(score, item);
                 }
                 logits.push(score);
+            }
+            if let Some(Capture::Full(trace)) = capture.as_mut() {
+                trace.logits.extend(logits.iter().map(|&id| t.value(id)));
             }
             let max = logits
                 .iter()
@@ -783,6 +822,28 @@ mod tests {
             .loss_masked(&[1, 2, 3], &[4, 10, 15], &[true, false, false])
             .unwrap();
         assert_eq!(with_future, alternate_labels);
+    }
+
+    #[test]
+    fn trace_keeps_the_full_causal_prefix_and_breaks_ties_by_expert_id() {
+        let config = ModelConfig {
+            vocab_size: 16,
+            layers: 2,
+            experts: 4,
+            top_k: 2,
+            ..ModelConfig::default()
+        };
+        let mut model = CpuModel::new(config.clone(), 19).unwrap();
+        for block in Layout::from_config(&config).layers {
+            let end = block.router + config.width * config.experts;
+            model.weights[block.router..end].fill(0.0);
+        }
+        let full = model.forward_trace(&[1, 2, 3]).unwrap();
+        let prefix = model.forward_trace(&[1, 2]).unwrap();
+        assert_eq!(full.routes, vec![vec![vec![0, 1]; 3]; 2]);
+        assert_eq!(full.logits.len(), 3 * config.vocab_size);
+        assert_eq!(prefix.logits, full.logits[..2 * config.vocab_size]);
+        assert!(model.forward_trace(&[]).is_err());
     }
 
     #[test]

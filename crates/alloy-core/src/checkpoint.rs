@@ -136,38 +136,46 @@ pub fn save(path: &Path, state: &TrainingState) -> Result<()> {
         payload_json: String::from_utf8(serialized)?,
     };
     let encoded = serde_json::to_vec_pretty(&envelope)?;
+    publish(path, |stream| stream.write_all(&encoded))
+}
+
+/// A failed writer owns only the file it created. A left-over staging file
+/// after process death must neither block a retry nor be adopted by one.
+fn publish(path: &Path, write: impl FnOnce(&mut fs::File) -> std::io::Result<()>) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
     let parent = path
         .parent()
         .ok_or_else(|| error("Checkpoint requires a parent directory"))?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
     fs::create_dir_all(parent)?;
-    let unique = format!(
-        "{}.{}.tmp",
-        path.file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("checkpoint"),
-        std::process::id()
-    );
-    let temp = parent.join(unique);
-    {
-        let mut stream = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        if let Err(e) = (|| -> std::io::Result<()> {
-            stream.write_all(&encoded)?;
-            stream.sync_all()?;
-            Ok(())
-        })() {
-            let _ = fs::remove_file(&temp);
-            return Err(e.into());
+    let (temp, mut stream) = loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let temp = parent.join(format!(".alloy-{}-{id}.tmp", std::process::id()));
+        match fs::File::create_new(&temp) {
+            Ok(stream) => break (temp, stream),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
         }
-    }
-    if let Err(e) = fs::rename(&temp, path) {
+    };
+    let written = write(&mut stream).and_then(|()| stream.sync_all());
+    drop(stream);
+    if let Err(e) = written.and_then(|()| fs::rename(&temp, path)) {
         let _ = fs::remove_file(&temp);
         return Err(e.into());
     }
+    // Rename has already published a complete file. Report a failed directory
+    // sync to the caller, since crash durability would then be uncertain.
+    #[cfg(unix)]
+    fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
+
 pub fn load(path: &Path) -> Result<TrainingState> {
     if path.is_symlink() {
         return Err(error("Symlinked checkpoint not allowed"));
@@ -190,6 +198,31 @@ mod tests {
     use super::*;
     use crate::model::ModelConfig;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn staged_write_and_rename_failures_preserve_the_previous_generation() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("alloy-publish-{stamp}"));
+        let path = dir.join("checkpoint.json");
+        publish(&path, |file| file.write_all(b"committed")).unwrap();
+        let failed = publish(&path, |file| {
+            file.write_all(b"partial")?;
+            Err(std::io::Error::other("injected failure"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"committed");
+        let occupied = dir.join("directory");
+        fs::create_dir(&occupied).unwrap();
+        assert!(publish(&occupied, |file| file.write_all(b"new")).is_err());
+        assert!(occupied.is_dir());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        publish(&path, |file| file.write_all(b"retried")).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"retried");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn legacy_v1_without_new_identity_fields_is_readable() {
