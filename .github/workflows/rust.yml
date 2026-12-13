@@ -534,6 +534,14 @@ jobs:
         run: |
           cargo build --locked -p alloy-cli --features multi-cuda,multi-rocm
           target/debug/alloy backend-capabilities
+          echo '{}' > /tmp/alloy-empty-trace.json
+          for backend in cuda rocm; do
+            if target/debug/alloy burn-tars-parity --fixture /tmp/alloy-empty-trace.json \
+                --backend "$backend" --device 0 2>/tmp/alloy-device-error; then
+              exit 1
+            fi
+            grep -F "Device 0 unavailable" /tmp/alloy-device-error
+          done
           for backend in dp-cuda dp-rocm; do
             if target/debug/alloy dp-preflight --backend "$backend" --devices 0,1; then
               echo "Unexpected success without visible devices"

@@ -76,6 +76,52 @@ fn bound_device(plan: &DataParallel, rank: usize) -> Result<Device> {
     Ok(d)
 }
 
+pub(crate) struct Probe {
+    pub device: Device,
+    pub hardware: Option<(String, String)>,
+    pub label: &'static str,
+}
+
+pub(crate) fn probe(fabric: Fabric, id: usize) -> Result<Probe> {
+    let visible = match fabric {
+        #[cfg(feature = "multi-cuda")]
+        Fabric::Cuda => Device::enumerate(burn::tensor::DeviceType::Cuda)
+            .into_vec()
+            .len(),
+        #[cfg(feature = "multi-rocm")]
+        Fabric::Rocm => Device::enumerate(burn::tensor::DeviceType::Rocm)
+            .into_vec()
+            .len(),
+        _ => usize::MAX,
+    };
+    if id >= visible {
+        return Err(error(format!("Device {id} unavailable ({visible} visible)")));
+    }
+    let d = device(fabric, id)?;
+    #[cfg(any(feature = "multi-cuda", feature = "multi-rocm"))]
+    let hardware = if fabric == Fabric::Flex {
+        None
+    } else {
+        Some(gpu_identity(&d)?)
+    };
+    #[cfg(not(any(feature = "multi-cuda", feature = "multi-rocm")))]
+    let hardware = None;
+    let x = Tensor::<1>::from_floats([2.0_f32, 3.0], &d);
+    let values = (x.clone() * x)
+        .sum()
+        .to_data()
+        .try_to_vec::<f32>()
+        .map_err(|e| error(format!("Device {id} read failed: {e}")))?;
+    if values != [13.0] {
+        return Err(error(format!("Device {id} arithmetic failed")));
+    }
+    Ok(Probe {
+        device: d,
+        hardware,
+        label: label(fabric),
+    })
+}
+
 /// Never infer hardware availability from a Cargo feature. Force computation
 /// and a blocking read on every requested device before opening a run.
 pub fn preflight(plan: &DataParallel) -> Result<DataParallel> {
@@ -83,42 +129,13 @@ pub fn preflight(plan: &DataParallel) -> Result<DataParallel> {
     catch_unwind(AssertUnwindSafe(|| -> Result<DataParallel> {
         let mut bound = plan.clone();
         bound.hardware.clear();
-        let visible = match plan.fabric {
-            #[cfg(feature = "multi-cuda")]
-            Fabric::Cuda => Device::enumerate(burn::tensor::DeviceType::Cuda)
-                .into_vec()
-                .len(),
-            #[cfg(feature = "multi-rocm")]
-            Fabric::Rocm => Device::enumerate(burn::tensor::DeviceType::Rocm)
-                .into_vec()
-                .len(),
-            _ => usize::MAX,
-        };
-        #[cfg(any(feature = "multi-cuda", feature = "multi-rocm"))]
         let mut addresses = std::collections::BTreeSet::new();
         for &id in &plan.devices {
-            if id >= visible {
-                return Err(error(format!(
-                    "Device {id} unavailable ({visible} visible)"
-                )));
-            }
-            let d = device(plan.fabric, id)?;
-            #[cfg(any(feature = "multi-cuda", feature = "multi-rocm"))]
-            if plan.fabric != Fabric::Flex {
-                let (hardware, address) = gpu_identity(&d)?;
-                if !addresses.insert(address.clone()) {
+            if let Some((hardware, address)) = probe(plan.fabric, id)?.hardware {
+                if !addresses.insert(address) {
                     return Err(error("Multiple ranks resolve to the same physical GPU"));
                 }
                 bound.hardware.push(hardware);
-            }
-            let x = Tensor::<1>::from_floats([2.0_f32, 3.0], &d);
-            let values = (x.clone() * x)
-                .sum()
-                .to_data()
-                .try_to_vec::<f32>()
-                .map_err(|e| error(format!("Device {id} read failed: {e}")))?;
-            if values != [13.0] {
-                return Err(error(format!("Device {id} arithmetic failed")));
             }
         }
         bound.validate_bound()?;

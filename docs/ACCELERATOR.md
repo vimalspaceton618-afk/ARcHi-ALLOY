@@ -64,6 +64,23 @@ tie test documents this policy independently of PyTorch's unspecified tie
 order. Fixtures use imported initial weights and zero dropout. Matching
 random initialization and nonzero dropout still needs separate evidence.
 
+## Single-device parity
+
+Run the same frozen Python reference on one explicitly selected card with
+the matching vendor runtime installed. Use a fresh trace from the generator
+above. Each command checks device availability and physical identity, then
+uses that card for both the FP32 graph and sparse tensor AdamW.
+
+```sh
+cargo run --locked -p alloy-cli --features multi-cuda -- burn-tars-parity --fixture /tmp/trace.json --backend cuda --device 0
+cargo run --locked -p alloy-cli --features multi-rocm -- burn-tars-parity --fixture /tmp/trace.json --backend rocm --device 0
+```
+
+Record the JSON report with the exact revision, driver and trace digest.
+Require a successful exit, six cases and 21 updates, the intended hardware,
+and matching routes, gradient presence and clocks. This comparison covers
+tiny FP32 fixtures. BF16 and multi-device results require separate runs.
+
 ## Proposed boundary
 
 - A device-independent training request carries model configuration, named

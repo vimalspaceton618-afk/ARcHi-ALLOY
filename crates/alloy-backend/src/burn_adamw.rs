@@ -79,7 +79,13 @@ pub(crate) fn update_on(
             || !close(second[j].into(), expected.second[i], 2e-10)
         {
             return Err(error(format!(
-                "Tensor AdamW disagrees with FP64 at parameter {i}"
+                "Tensor AdamW disagrees with FP64 at parameter {i}, step {}, \
+                 norm delta {:.3e}, weight delta {:.3e}, m delta {:.3e}, v delta {:.3e}",
+                opt.step + 1,
+                f64::from(norm) - expected_norm,
+                f64::from(weights[j]) - reference.weights[i],
+                f64::from(first[j]) - expected.first[i],
+                f64::from(second[j]) - expected.second[i]
             )));
         }
     }

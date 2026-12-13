@@ -8,6 +8,7 @@
 
 use alloy_core::{
     error,
+    mesh::Fabric,
     model::{BatchObjective, CpuModel, ModelConfig, ROUTER_AUX_WEIGHT},
     Result,
 };
@@ -511,6 +512,8 @@ pub struct PythonBurnParity {
     pub passed: bool,
     pub device: &'static str,
     pub optimizer: &'static str,
+    pub ordinal: usize,
+    pub hardware: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -557,6 +560,22 @@ pub(crate) fn max_error(actual: &[f64], expected: &[f64]) -> Result<f64> {
 }
 
 pub fn check_python_fixture(fixture: serde_json::Value) -> Result<PythonBurnParity> {
+    check_python_fixture_on(fixture, Fabric::Flex, 0)
+}
+
+/// Replay the same reference and optimizer on one explicitly selected device.
+pub fn check_python_fixture_on(
+    fixture: serde_json::Value,
+    fabric: Fabric,
+    ordinal: usize,
+) -> Result<PythonBurnParity> {
+    let probe = crate::parallel::probe(fabric, ordinal)?;
+    if fabric != Fabric::Flex
+        && fixture["source_sha256"]
+            != "b67e694b40072ee3707545e4cb8df7f2580e416dbc7ce4c66ea8d984e599913a"
+    {
+        return Err(error("GPU comparison requires the pinned TARS fixture"));
+    }
     if fixture["reference"] != "Python TARS tars.neural.TarsSparseTransformer" {
         return Err(error("Unrecognized Python TARS reference source"));
     }
@@ -565,7 +584,9 @@ pub fn check_python_fixture(fixture: serde_json::Value) -> Result<PythonBurnPari
         all_expert_presence_match: true,
         all_clocks_match: true,
         all_routes_match: true,
-        device: "burn-flex-cpu-f32",
+        device: probe.label,
+        ordinal,
+        hardware: probe.hardware.map(|(identity, _)| identity),
         optimizer: "tensor-adamw-f32",
         ..Default::default()
     };
@@ -583,14 +604,22 @@ pub fn check_python_fixture(fixture: serde_json::Value) -> Result<PythonBurnPari
         }
         let mut opt = alloy_core::optim::AdamW::new(model.weights.len(), 0.005)?;
         for step in case.steps {
-            let result =
-                forward_backward(&model, &step.input, &step.target, &step.mask).map_err(|e| {
-                    error(format!(
-                        "Python parity {} step {}: {e}",
-                        case.name,
-                        opt.step + 1
-                    ))
-                })?;
+            let result = execute(
+                &model,
+                &step.input,
+                &step.target,
+                &step.mask,
+                probe.device.clone(),
+                probe.label,
+                None,
+            )
+            .map_err(|e| {
+                error(format!(
+                    "Python parity {} step {}: {e}",
+                    case.name,
+                    opt.step + 1
+                ))
+            })?;
             report.max_logit_abs = report
                 .max_logit_abs
                 .max(max_error(&result.logits, &step.logits)?);
@@ -619,11 +648,12 @@ pub fn check_python_fixture(fixture: serde_json::Value) -> Result<PythonBurnPari
                 .max_total_loss_abs
                 .max((result.total_loss - step.total_loss).abs());
             report.all_expert_presence_match &= result.present == step.present;
-            let norm = super::burn_adamw::update(
+            let norm = super::burn_adamw::update_on(
                 &mut model,
                 &mut opt,
                 &result.gradients,
                 &result.present,
+                probe.device.clone(),
             )?;
             report.max_norm_abs = report.max_norm_abs.max((norm - step.gradient_norm).abs());
             report.max_weight_abs = report
@@ -640,6 +670,13 @@ pub fn check_python_fixture(fixture: serde_json::Value) -> Result<PythonBurnPari
             report.checked_steps += 1;
         }
         report.checked_cases += 1;
+    }
+    if fabric != Fabric::Flex
+        && (!names.contains("tars_native_labels")
+            || !names.contains("ada_token_256")
+            || report.checked_steps < 21)
+    {
+        return Err(error("GPU comparison requires both label objectives"));
     }
     report.passed = [
         "gate0_top2",
